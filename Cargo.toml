@@ -31,7 +31,7 @@ zbus = { version = "5.19", features = ["blocking-api"] }
 
 # GUI: Rune for the frontend, settings and annotated-image viewer.
 # Pinned to a `dev` revision: Rune is pre-release and `dev` is never rewritten.
-rune = { git = "https://github.com/anomalyco/rune", rev = "353829be7e704f6df380a6159103a0918a080690" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
 
 # File dialogs
 rfd = "0.14"
@@ -42,13 +42,14 @@ directories = "6.0"
 # Rune ships patched forks in its workspace; Cargo does not inherit a
 # dependency's patches, so the app must patch them at the same revision.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "353829be7e704f6df380a6159103a0918a080690" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "353829be7e704f6df380a6159103a0918a080690" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "353829be7e704f6df380a6159103a0918a080690" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "353829be7e704f6df380a6159103a0918a080690" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "353829be7e704f6df380a6159103a0918a080690" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "353829be7e704f6df380a6159103a0918a080690" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "353829be7e704f6df380a6159103a0918a080690" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "353829be7e704f6df380a6159103a0918a080690" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4ff9204352bfca438f2532f607caffc043eaa104" }
 
 [profile.release]
