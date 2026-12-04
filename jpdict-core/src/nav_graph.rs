@@ -995,7 +995,7 @@ mod tests {
     //! `[north, south, east, west] = [0, 1, 2, 3]` on both sides (mobile
     //! `OcrOverlayStateController.navigate` maps DPAD_UP/DOWN/RIGHT/LEFT to
     //! 0/1/2/3; PC `overlay_state.rs:244-250` maps the same). The graph
-    //! internals are PC-side per `docs/pipeline/reading-order.md` — the
+    //! internals are PC-side per `tests/conformance/cases/reading-order-01-mixed.json` — the
     //! mobile `nav_graph_core` crate shares the shape (local/greedy/wrap
     //! phases, `(i+1)%n` fallback ring) but not the constants — so these
     //! tests pin exact PC neighbour indices.
@@ -1035,7 +1035,8 @@ mod tests {
 
     /// Two vertical columns of six chars in reading order: the right column
     /// first, since `sort_detected_boxes` orders verticals right-edge-first
-    /// (`docs/pipeline/reading-order.md`; mobile `OcrEngine.sortDetectedBoxes`).
+    /// (`tests/conformance/cases/reading-order-01-mixed.json`; mobile
+    /// `OcrEngine.sortDetectedBoxes`).
     fn v_cols_2x6() -> Vec<BoundingBox> {
         let mut out = Vec::new();
         for &x in &[380, 300] {
@@ -1239,8 +1240,8 @@ mod tests {
     }
 
     /// Future conformance case `nav-graph-05-mixed`: three horizontal chars
-    /// then three vertical chars (reading order is horizontals-first per
-    /// `docs/pipeline/reading-order.md`). East reaches from the line end into
+    /// then three vertical chars (reading order is horizontals-first, pinned
+    /// by `tests/conformance/cases/reading-order-01-mixed.json`). East reaches from the line end into
     /// the column head; the column's west reaches back; the 45° cone leaves
     /// genuinely empty directions (`n` sentinel → `navigate` None).
     #[test]

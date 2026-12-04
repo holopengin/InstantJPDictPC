@@ -1,10 +1,10 @@
 //! Shared cross-platform conformance corpus runner (dataset half of
 //! `pipeline-sharing/01`).
 //!
-//! Cases live in `tests/conformance/cases/*.json` (format: `FORMAT.md`,
-//! tolerances: `TOLERANCES.md`). Each `#[test]` below runs every case of one
-//! `kind`; `every_case_has_a_runner` fails on orphan or unknown-kind files so
-//! a case can never silently stop running.
+//! Cases live in `tests/conformance/cases/*.json` (envelope checked by
+//! `tools/check_agent_text.py`, tolerances: `TOLERANCES.md`). Each `#[test]`
+//! below runs every case of one `kind`; `every_case_has_a_runner` fails on
+//! orphan or unknown-kind files so a case can never silently stop running.
 //!
 //! `CONFORMANCE_DUMP=1 cargo test conformance` prints each case's actual
 //! pipeline output for seeding new expectations — paste them into the JSON
@@ -243,6 +243,22 @@ fn every_case_has_a_runner() {
         assert!(
             known.contains(&kind),
             "{id}: unknown kind {kind} — add a runner or fix the case"
+        );
+        // Envelope fields the corpus requires. A new case that forgets the
+        // provenance fields fails here instead of silently entering the
+        // cross-platform corpus without a mirror or a reason.
+        let description = v["description"].as_str().unwrap_or_default();
+        assert!(
+            !description.trim().is_empty(),
+            "{id}: `description` must say what the case pins and why"
+        );
+        assert!(
+            v.get("mobile_mirror").is_some(),
+            "{id}: `mobile_mirror` is required (null when PC-hosted-only)"
+        );
+        assert!(
+            v["case"].is_object(),
+            "{id}: `case` must be an object"
         );
     }
 }
@@ -1032,7 +1048,7 @@ fn percentile_px(xs: &mut [f64], q: f64) -> f64 {
 /// `gold` also drives the per-case Tier-2-style metrics, printed under
 /// `CONFORMANCE_DUMP=1` as *reporting only*. The dump deliberately prints no
 /// rects: expectations for this kind are the reference's output, so a dump
-/// of the port's geometry would be circular (FORMAT.md, `char_placement`).
+/// of the port's geometry would be circular.
 #[test]
 fn char_placement_cases() {
     for (name, v) in kind_cases("char_placement") {

@@ -791,6 +791,20 @@ mod tests {
         assert!(approx(gaps[0].ratio, 1.6));
     }
 
+    /// The horizontal twin of the inclusive boundary: spacings 20, 20, 36, 20
+    /// → 1.80× exactly. The measured curve is quoted as "ratio ≥ 1.8".
+    #[test]
+    fn the_horizontal_threshold_is_inclusive_at_1_8() {
+        let gaps = GapDetector::default().detect(&make_line(
+            TEXT5,
+            horizontal_boxes(&[10, 30, 50, 86, 106]),
+            false,
+        ));
+
+        assert_eq!(gaps.len(), 1);
+        assert!(approx(gaps[0].ratio, 1.8));
+    }
+
     /// Android `thresholds_are_configurable_per_orientation`: never hardcoded,
     /// and a caller may sweep the curve without rebuilding the detector.
     #[test]

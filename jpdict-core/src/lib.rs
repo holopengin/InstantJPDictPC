@@ -44,9 +44,8 @@
 //!   (`Option<impl Fn(ImportProgress)>`), never a stored handle.
 //!
 //! Test-only: the shared conformance corpus lives at `tests/conformance/`
-//! (kept there so the documented location in `tests/conformance/FORMAT.md`
-//! and the Android re-sync procedure keep working); this crate's harness
-//! (`conformance`, `#[cfg(test)]`) reaches it via `../tests`, as do the
+//! (kept there so the Android re-sync procedure keeps working); this crate's
+//! harness (`conformance`, `#[cfg(test)]`) reaches it via `../tests`, as do the
 //! `assets/`, `fonts/`, and `test_images/` fixtures.
 //!
 //! # Features

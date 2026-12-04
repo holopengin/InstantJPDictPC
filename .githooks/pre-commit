@@ -3,6 +3,9 @@
 # Run once per clone: git config core.hooksPath .githooks
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT/tools/check_agent_text.py"
+fi
 MOBILE=${INSTANTJPDICT_MOBILE:-"$ROOT/../InstantJPDict"}
 [ -d "$MOBILE" ] || exit 0
 exec "$ROOT/tools/sync_ppocr_core.sh" --check "$MOBILE"

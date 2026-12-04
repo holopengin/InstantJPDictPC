@@ -75,9 +75,8 @@ fonts/              bundled Noto Sans/Serif JP
 native/             shared PP-OCRv6 / kana ncnn C++ cores
 tests/              integration tests + shared conformance corpus
 test_images/        OCR fixtures
-tools/              ncnn build and mobile-sync scripts
+tools/              ncnn build, mobile-sync, and agent-text checks
 packaging/          .desktop file, icon, AppImage build
-docs/pipeline/      pipeline invariant specifications
 ```
 
 ## License
