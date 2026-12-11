@@ -1060,7 +1060,7 @@ impl OcrViewer {
                     .center()
                     .rotate(tilt)
                     .on_drag(pan_drag)
-                    .on_press_tx(move |s: &mut ViewerApp, tx: &mut Tx| {
+                    .on_press(move |s: &mut ViewerApp, tx: &mut Tx| {
                         tx.instant();
                         s.viewer.select_character(li, ci);
                         tx.scroll_to_instant("dict_scroll", 0.0, 0.0);
@@ -1710,7 +1710,7 @@ impl OcrViewer {
                     .fill(if is_selected { YELLOW } else { CHIP_BG })
                     .center()
                     .transition(Transition::none())
-                    .on_press_tx(move |s: &mut ViewerApp, tx: &mut Tx| {
+                    .on_press(move |s: &mut ViewerApp, tx: &mut Tx| {
                         // Fill and text colour must change together; without this the
                         // text keeps Rune's short colour fade while the fill snaps.
                         tx.instant();
@@ -1802,7 +1802,7 @@ impl OcrViewer {
                         .fill(if is_selected { YELLOW } else { CHIP_BG })
                         .center()
                         .transition(Transition::none())
-                        .on_press_tx(move |s: &mut ViewerApp, tx: &mut Tx| {
+                        .on_press(move |s: &mut ViewerApp, tx: &mut Tx| {
                             // Match the neighbour chips: selection colour and
                             // background change in the same frame.
                             tx.instant();

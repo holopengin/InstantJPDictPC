@@ -31,7 +31,7 @@ zbus = { version = "5.19", features = ["blocking-api"] }
 
 # GUI: Rune for the frontend, settings and annotated-image viewer.
 # Pinned to a `dev` revision: Rune is pre-release and `dev` is never rewritten.
-rune = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4b7404f4fea04dabf2cb7733f1f5563e37ca3b11" }
 
 # File dialogs
 rfd = "0.14"
@@ -42,14 +42,10 @@ directories = "6.0"
 # Rune ships patched forks in its workspace; Cargo does not inherit a
 # dependency's patches, so the app must patch them at the same revision.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "186a1b870fd9e85789c8a08399cbbd6e58249a4c" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "4b7404f4fea04dabf2cb7733f1f5563e37ca3b11" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4b7404f4fea04dabf2cb7733f1f5563e37ca3b11" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4b7404f4fea04dabf2cb7733f1f5563e37ca3b11" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4b7404f4fea04dabf2cb7733f1f5563e37ca3b11" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "4b7404f4fea04dabf2cb7733f1f5563e37ca3b11" }
 
 [profile.release]
