@@ -421,6 +421,8 @@ pub struct GlyphLayerOptions {
     pub fit_mode: GlyphFitMode,
     pub show_boxes: Option<BoxStyle>,
     pub pan_threshold: f32,
+    /// Screenshot opacity under the scrim (`0..=1`).
+    pub image_opacity: f32,
 }
 
 impl Default for GlyphLayerOptions {
@@ -436,6 +438,7 @@ impl Default for GlyphLayerOptions {
             fit_mode: GlyphFitMode::Mobile,
             show_boxes: None,
             pan_threshold: metrics::PAN_THRESHOLD,
+            image_opacity: theme::IMAGE_OPACITY,
         }
     }
 }
@@ -630,7 +633,7 @@ pub fn glyph_layer(
                             .absolute(0.0, 0.0)
                             .size(iw * scale, ih * scale)
                             .pixels_fit(img, SurfaceFit::Fill)
-                            .opacity(theme::IMAGE_OPACITY),
+                            .opacity(options.image_opacity),
                     )
                     .child(
                         el()
@@ -737,7 +740,7 @@ fn build_image_layers(options: &GlyphLayerOptions, iw: f32, ih: f32) -> Vec<El> 
                 .absolute(0.0, 0.0)
                 .size(iw, ih)
                 .pixels_fit(img, SurfaceFit::Fill)
-                .opacity(theme::IMAGE_OPACITY),
+                .opacity(options.image_opacity),
         );
         out.push(
             el()

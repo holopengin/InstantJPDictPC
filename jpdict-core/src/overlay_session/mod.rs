@@ -113,6 +113,7 @@ pub struct OverlaySession {
     pub show_diff: bool,
     pub face: FontFace,
     pub show_pitch: bool,
+    pub overlay_screenshot_alpha: f32,
     pub density: f32,
     pub status_bar_height: f32,
 }
@@ -168,6 +169,7 @@ impl OverlaySession {
             show_diff: false,
             face: FontFace::Sans,
             show_pitch: false,
+            overlay_screenshot_alpha: 0.86,
             density: 1.0,
             status_bar_height: 0.0,
         }
@@ -185,6 +187,13 @@ impl OverlaySession {
     pub fn set_image_size(&mut self, width: u32, height: u32) {
         self.img_w = width;
         self.img_h = height;
+    }
+
+    /// Screenshot opacity under the overlay scrim (`0..=1`).
+    pub fn set_overlay_screenshot_alpha(&mut self, alpha: f32) {
+        if alpha.is_finite() {
+            self.overlay_screenshot_alpha = alpha.clamp(0.0, 1.0);
+        }
     }
 
     pub fn install_char_lm(&mut self, lm: Option<Arc<CharLm>>) {
@@ -1080,9 +1089,20 @@ impl OverlaySession {
     /// optimistically updates saved flags in the current snapshot and
     /// invalidates the lookup cache. The host persists via
     /// `data::bookmarks::toggle_bookmark` and may use `.into_effects()`.
-    pub fn toggle_bookmark(&mut self, term: &str) -> Option<BookmarkToggle> {
+    pub fn toggle_bookmark(&mut self, term_or_key: &str) -> Option<BookmarkToggle> {
         let snapshot = self.current_lookup.as_ref()?;
-        let entry = snapshot.entries.iter().find(|entry| entry.term == term)?;
+        let entry = snapshot.entries.iter().find(|entry| {
+            entry.term == term_or_key
+                || entry
+                    .bookmark
+                    .as_ref()
+                    .is_some_and(|candidate| {
+                        format!(
+                            "{}｜{}｜{}",
+                            candidate.kanji, candidate.reading, candidate.dictionary_name
+                        ) == term_or_key
+                    })
+        })?;
         let candidate: BookmarkCandidate = entry.bookmark.clone()?;
         let saved = !entry.bookmark_saved;
         let key = candidate.key();
@@ -1576,6 +1596,7 @@ impl OverlaySession {
             show_diff: self.show_diff,
             face: self.face,
             show_pitch: self.show_pitch,
+            overlay_screenshot_alpha: self.overlay_screenshot_alpha,
         }
     }
 

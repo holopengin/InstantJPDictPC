@@ -62,6 +62,8 @@ pub struct OverlayModel {
     pub show_diff: bool,
     /// Whether the diff view is currently active (host/view state).
     pub diff: bool,
+    /// Screenshot opacity under the scrim (`0..=1`).
+    pub overlay_screenshot_alpha: f32,
 }
 
 impl Default for OverlayModel {
@@ -85,6 +87,7 @@ impl Default for OverlayModel {
             show_back: false,
             show_diff: false,
             diff: false,
+            overlay_screenshot_alpha: theme::IMAGE_OPACITY,
         }
     }
 }
@@ -190,6 +193,8 @@ pub struct OverlayLayout {
     /// Optional annotation box overlay.
     pub show_boxes: Option<BoxStyle>,
     pub fit_mode: GlyphFitMode,
+    /// Override screenshot opacity (`AppSettings.overlay_screenshot_alpha`).
+    pub screenshot_alpha: Option<f32>,
 }
 
 impl Default for OverlayLayout {
@@ -211,6 +216,7 @@ impl Default for OverlayLayout {
             long_press_copy: true,
             show_boxes: None,
             fit_mode: GlyphFitMode::Mobile,
+            screenshot_alpha: None,
         }
     }
 }
@@ -490,6 +496,9 @@ pub fn overlay_view(
         fit_mode: layout.fit_mode,
         show_boxes: layout.show_boxes,
         pan_threshold,
+        image_opacity: layout
+            .screenshot_alpha
+            .unwrap_or(model.overlay_screenshot_alpha),
     };
     root = root.child(glyph::glyph_layer(
         &glyph_model,

@@ -161,6 +161,8 @@ pub struct OcrViewer {
     /// Whether the diff view is currently active.
     pub diff_active: bool,
     toast_until: Option<Instant>,
+    /// Screenshot opacity under the overlay scrim.
+    overlay_screenshot_alpha: f32,
 }
 
 impl OcrViewer {
@@ -199,6 +201,7 @@ impl OcrViewer {
             show_diff_button: false,
             diff_active: false,
             toast_until: None,
+            overlay_screenshot_alpha: 0.86,
         }
     }
 
@@ -210,6 +213,8 @@ impl OcrViewer {
         self.blank_gaps = settings.blank_gaps;
         self.show_diff_button = settings.show_overlay_diff_button;
         self.session.show_diff = settings.show_overlay_diff_button;
+        self.session.set_overlay_screenshot_alpha(settings.overlay_screenshot_alpha);
+        self.overlay_screenshot_alpha = settings.overlay_screenshot_alpha;
     }
 
     /// Set the screenshot after the bootstrap thread decoded it.
@@ -714,6 +719,7 @@ impl OcrViewer {
             show_back: false,
             show_diff: self.show_diff_button,
             diff: self.diff_active,
+            overlay_screenshot_alpha: self.overlay_screenshot_alpha,
             ..OverlayModel::default()
         }
     }
@@ -747,6 +753,7 @@ impl OcrViewer {
             long_press_copy: true,
             show_boxes: None,
             fit_mode: GlyphFitMode::Mobile,
+            screenshot_alpha: Some(self.overlay_screenshot_alpha),
         }
     }
 

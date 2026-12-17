@@ -442,6 +442,8 @@ pub struct ViewSnapshot {
     /// `"sans"` or `"serif"`.
     pub face: FontFace,
     pub show_pitch: bool,
+    /// Screenshot opacity under the overlay scrim (`0..=1`).
+    pub overlay_screenshot_alpha: f32,
 }
 
 impl Default for ViewSnapshot {
@@ -471,6 +473,7 @@ impl Default for ViewSnapshot {
             show_diff: false,
             face: FontFace::Sans,
             show_pitch: false,
+            overlay_screenshot_alpha: 0.86,
         }
     }
 }
