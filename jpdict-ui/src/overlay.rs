@@ -564,8 +564,10 @@ pub fn overlay_view(
         );
     }
 
-    // Status chip (+ progress bar when a determinate progress exists).
-    if !model.status.is_empty() || model.progress_fraction().is_some() {
+    // Status chip (+ progress bar when determinate, or an indeterminate bar
+    // while loading with no numeric fraction).
+    let indeterminate = model.loading && model.progress_fraction().is_none();
+    if !model.status.is_empty() || model.progress_fraction().is_some() || indeterminate {
         let status_y = status_chip_y(ih, top, bottom, panel_open, panel_top, at_top);
         let mut stack = rune::col().items_center().gap(4.0);
         if !model.status.is_empty() {
@@ -589,6 +591,20 @@ pub fn overlay_view(
                     .child(widgets::progress_bar(
                         None,
                         p,
+                        theme,
+                        theme::app_accent(0, true),
+                    )),
+            );
+        } else if indeterminate {
+            stack = stack.child(
+                rune::col()
+                    .w(140.0)
+                    .padding(6.0)
+                    .fill(theme.card)
+                    .radius(theme::radius::TOAST)
+                    .child(widgets::progress_bar(
+                        None,
+                        0.35,
                         theme,
                         theme::app_accent(0, true),
                     )),
