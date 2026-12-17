@@ -1553,12 +1553,12 @@ impl OverlaySession {
             if nonempty.is_empty() {
                 return None;
             }
-            let start = nonempty
+            // Keep document order: the strip/column highlights the selected
+            // line in place instead of rotating the list whenever the anchor
+            // moves (which made earlier lines jump to the far end and vanish
+            // from the visible strip when tapping a neighbour).
+            let ordered: Vec<SnapshotNeighborLine> = nonempty
                 .iter()
-                .position(|line| line.line_idx == anchor.line)?;
-            let ordered: Vec<SnapshotNeighborLine> = nonempty[start..]
-                .iter()
-                .chain(nonempty[..start].iter())
                 .map(|line| SnapshotNeighborLine {
                     line: line.line_idx,
                     chars: line.chars.iter().map(|c| c.text.clone()).collect(),

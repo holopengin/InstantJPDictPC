@@ -1109,3 +1109,29 @@ mod db_tests {
         );
     }
 }
+
+#[test]
+fn neighbor_snapshot_order_is_stable_across_anchor_changes() {
+    let mut s = session_with_lines(vec![
+        line("あい", vec![bbox(0, 0, 10, 10), bbox(10, 0, 20, 10)]),
+        line("うえ", vec![bbox(0, 20, 10, 30), bbox(10, 20, 20, 30)]),
+        line("おか", vec![bbox(0, 40, 10, 50), bbox(10, 40, 20, 50)]),
+    ]);
+    s.set_cursor(0, 1);
+    let first = s.view_snapshot().neighbors.expect("neighbors");
+    assert_eq!(
+        first.lines.iter().map(|l| l.line).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(first.selected_line, 0);
+    assert_eq!(first.selected_char, 1);
+
+    s.tap_glyph(2, 0);
+    let after = s.view_snapshot().neighbors.expect("neighbors");
+    assert_eq!(
+        after.lines.iter().map(|l| l.line).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(after.selected_line, 2);
+    assert_eq!(after.selected_char, 0);
+}
