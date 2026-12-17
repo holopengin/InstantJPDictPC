@@ -11,20 +11,21 @@ members = ["jpdict-core", "jpdict-ui"]
 [dependencies]
 # UI-free OCR + dictionary pipeline (see jpdict-core/src/lib.rs for the boundary).
 jpdict-core = { path = "jpdict-core" }
+# Shared Rune UI: theme tokens, fonts, overlay entry/lookup/glyph/alternatives.
+jpdict-ui = { path = "jpdict-ui" }
 
 # Image loading for captures and viewer display
 image = "0.25"
 # JPEG XL decoding (the `image` crate has no native JXL support)
 jxl-oxide = { version = "0.12", features = ["image"] }
 
-# Panel font metrics (fontdue) and vertical metrics (ttf-parser) for the overlay
-fontdue = "0.9"
-ttf-parser = { version = "0.21", default-features = false, features = ["opentype-layout"] }
-
 # Utilities
 log = "0.4"
 env_logger = "0.11"
 anyhow = "1.0"
+
+# Font metrics used by the vertical-layout integration test.
+fontdue = "0.9"
 
 # Screenshot capture (--capture): talk to KWin's ScreenShot2 D-Bus API
 zbus = { version = "5.19", features = ["blocking-api"] }

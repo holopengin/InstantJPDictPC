@@ -351,9 +351,19 @@ fn detection_annotations(boxes: &[BoundingBox], rotated: &[RotatedBox]) -> Vec<D
 /// Run detection + recognition with the worker's engine, returning one
 /// annotation per detected box (detection-only entries where recognition
 /// produced no text).
+fn recognize_options(
+    tuning: &jpdict_core::app_settings::OcrTuning,
+) -> jpdict_core::ocr_engine::RecognizeOptions {
+    let mut opts = jpdict_core::ocr_engine::RecognizeOptions::from_env();
+    opts.cap = tuning.box_placement_cap;
+    opts.rec_squish = tuning.rec_squish.clamp(0.2, 1.0);
+    opts
+}
+
 fn recognize_image(
     engine: &mut jpdict_core::ocr_engine::OcrEngine,
     image: &image::DynamicImage,
+    rec_opts: &jpdict_core::ocr_engine::RecognizeOptions,
 ) -> Result<Vec<DetectedAnnotation>> {
     let t_detect = std::time::Instant::now();
     let det = engine.detect_lines(image).context("line detection failed")?;
@@ -371,7 +381,8 @@ fn recognize_image(
     let batch_sz = engine.batch_size;
     let rec_mode = engine.recognition_mode;
     let t_recognize = std::time::Instant::now();
-    match jpdict_core::ocr_engine::recognize_boxes_collect(
+    let _ = (batch_sz, rec_mode);
+    match jpdict_core::ocr_engine::recognize_boxes_collect_with(
         image,
         &boxes,
         &rotated,
@@ -379,9 +390,8 @@ fn recognize_image(
         engine.kana_size.clone(),
         &ppocr_vocab,
         &rec_remap,
-        batch_sz,
-        rec_mode,
-        std::path::Path::new("/tmp"),
+        rec_opts,
+        None,
     ) {
         Ok(recognized) => {
             for (idx, ann) in recognized {
@@ -464,6 +474,7 @@ fn run_ocr_viewer(args: Vec<String>, data_dir: &std::path::Path) -> Result<()> {
             batch_size,
             tuning,
             app_settings.furigana_filter,
+            app_settings.ocr_tuning.clone(),
         );
     }
 
@@ -555,6 +566,7 @@ fn run_ocr_viewer(args: Vec<String>, data_dir: &std::path::Path) -> Result<()> {
     let image_path2 = image_path.clone();
     let bootstrap_data_dir = data_dir.to_path_buf();
     let furigana_filter = app_settings.furigana_filter;
+    let ocr_tuning = app_settings.ocr_tuning.clone();
     std::thread::Builder::new()
         .name("bootstrap".into())
         .spawn(move || {
@@ -644,10 +656,11 @@ fn run_ocr_viewer(args: Vec<String>, data_dir: &std::path::Path) -> Result<()> {
                 };
                 // CLI tuning flags apply to the very first detection; the
                 // viewer's tune keys adjust the same overrides live.
-                engine.det_thresh_override = tuning.thresh;
-                engine.det_unclip_override = tuning.unclip;
+                engine.det_thresh_override = tuning.thresh.or(Some(ocr_tuning.det_thresh));
+                engine.det_unclip_override = tuning.unclip.or(Some(ocr_tuning.det_unclip));
                 // #100: the furigana (ruby) rule switch, off by default.
                 engine.det_furigana = furigana_filter;
+                let rec_opts = recognize_options(&ocr_tuning);
                 println!(
                     "[Bootstrap] OCR engine created ({} chars) in {:.0} ms",
                     engine.ppocr_vocab.len(),
@@ -656,7 +669,7 @@ fn run_ocr_viewer(args: Vec<String>, data_dir: &std::path::Path) -> Result<()> {
 
                 // Warm up PP-OCR sessions
 
-                let results = match recognize_image(&mut engine, &image) {
+                let results = match recognize_image(&mut engine, &image, &rec_opts) {
                     Ok(results) => results,
                     Err(e) => {
                         eprintln!("[OCR] {e:#}");
@@ -698,7 +711,7 @@ fn run_ocr_viewer(args: Vec<String>, data_dir: &std::path::Path) -> Result<()> {
                                 break;
                             }
                             image = new_image;
-                            match recognize_image(&mut engine, &image) {
+                            match recognize_image(&mut engine, &image, &rec_opts) {
                                 Ok(results) => {
                                     if bootstrap_tx
                                         .send(BootstrapMsg::Results(results))
@@ -725,7 +738,7 @@ fn run_ocr_viewer(args: Vec<String>, data_dir: &std::path::Path) -> Result<()> {
                             engine.det_thresh_override = Some(cmd.thresh);
                             engine.det_unclip_override = Some(cmd.unclip);
                             let t_tune = std::time::Instant::now();
-                            match recognize_image(&mut engine, &image) {
+                            match recognize_image(&mut engine, &image, &rec_opts) {
                                 Ok(anns) => {
                                     println!(
                                         "[Tune] DET_THRESH={:.2} DET_UNCLIP={:.2} → {} boxes in {:.0} ms",
@@ -787,31 +800,21 @@ fn run_ocr_viewer(args: Vec<String>, data_dir: &std::path::Path) -> Result<()> {
         screen_h / ui_scale,
     );
 
-    // The face the overlay and the dictionary panel paint in. A serif
-    // selection whose bundled file is missing resolves the sans face.
-    let font_path = jpdict_core::overlay_font::find_font_path(face);
-    let loaded_face = font_path
-        .as_deref()
-        .map(jpdict_core::overlay_font::face_of)
-        .unwrap_or(face);
-    let font_bytes = font_path
-        .as_ref()
-        .and_then(|path| std::fs::read(path).ok())
-        .unwrap_or_default();
-    // The dictionary panel's flow layout packs lines against the real face;
-    // give it the same bytes Rune renders with.
-    crate::viewer::init_panel_metrics(&font_bytes);
-
-    // #43/#86: read once per run like the other Behaviour switches, so a
-    // change applies to the next launch.
-    let show_pitch = app_settings.pitch_accent;
+    // The face the overlay and the dictionary panel paint in comes from the
+    // shared AppSettings schema; both canonical faces are embedded via
+    // jpdict-ui's font module.
+    let loaded_face = face;
+    let boot_settings = app_settings.clone();
     let boot = move || {
         let mut viewer = OcrViewer::new_empty(screen_w, screen_h, face);
-        // #43/#86: the pitch line is opt-in (off by default, like mobile).
-        viewer.show_pitch = show_pitch;
-        viewer.state.install_char_lm(char_lm.clone());
-        viewer.state.install_oov_candidates(oov_candidates.clone());
-        viewer.state.install_kanji_variants(kanji_variants.clone());
+        viewer.apply_settings(&boot_settings);
+        viewer.session.install_char_lm(char_lm.clone());
+        viewer.session.install_oov_candidates(oov_candidates.clone());
+        viewer.session.install_kanji_variants(kanji_variants.clone());
+        viewer.det_thresh = boot_settings.ocr_tuning.det_thresh;
+        viewer.det_unclip = boot_settings.ocr_tuning.det_unclip;
+        viewer.det_thresh_default = viewer.det_thresh;
+        viewer.det_unclip_default = viewer.det_unclip;
         if let Some(t) = tuning.thresh {
             viewer.det_thresh = t;
             viewer.det_thresh_default = t;
@@ -820,13 +823,18 @@ fn run_ocr_viewer(args: Vec<String>, data_dir: &std::path::Path) -> Result<()> {
             viewer.det_unclip = u;
             viewer.det_unclip_default = u;
         }
-        crate::viewer::ViewerApp::new(viewer, bootstrap_rx, worker_tx)
+        crate::viewer::ViewerApp::new_with_settings(
+            viewer,
+            bootstrap_rx,
+            worker_tx,
+            &boot_settings,
+        )
     };
 
     let to_spawn_ms = t_start.elapsed().as_secs_f64() * 1000.0;
     println!("[DEBUG] To window spawn:         {:>8.2} ms", to_spawn_ms);
 
-    crate::viewer::run(boot, (screen_w, screen_h), loaded_face.family_name())?;
+    crate::viewer::run(boot, (screen_w, screen_h), loaded_face)?;
     Ok(())
 }
 
@@ -839,6 +847,7 @@ fn run_headless_batch(
     batch_size: usize,
     tuning: DetTuning,
     furigana_filter: bool,
+    ocr_tuning: jpdict_core::app_settings::OcrTuning,
 ) -> Result<()> {
     use std::path::{Path, PathBuf};
 
@@ -893,8 +902,8 @@ fn run_headless_batch(
         recognition_mode,
         batch_size,
     )?;
-    engine.det_thresh_override = tuning.thresh;
-    engine.det_unclip_override = tuning.unclip;
+    engine.det_thresh_override = tuning.thresh.or(Some(ocr_tuning.det_thresh));
+    engine.det_unclip_override = tuning.unclip.or(Some(ocr_tuning.det_unclip));
     engine.det_furigana = furigana_filter;
     println!(
         "[Batch] OCR engine created in {:.0} ms",

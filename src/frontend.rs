@@ -1,7 +1,5 @@
-//! Frontend launcher window, rendered with Rune.
-//!
-//! Shown when the app is launched with no arguments: one entry point into the
-//! settings/dictionary-management UI.
+//! Frontend launcher window, rendered with Rune and the shared mobile visual
+//! language via `jpdict-ui`.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,67 +7,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use rune::tok::type_;
-use rune::{canvas, col, el, row, text, AppSpec, Color, Cx, El, LineCap, Shape};
+use rune::{canvas, col, el, row, text, AppSpec, Color, Cx, El, LineCap, ScrollSpec, Shape};
 
 use crate::settings_window::{SettingsHost, SettingsWindow};
 use jpdict_core::app_settings::AppSettings;
 use jpdict_core::data::db::DictionaryDatabase;
+use jpdict_ui::theme::{self, radius, typography};
+use jpdict_ui::widgets;
 
-/// Bundled Japanese face: the frontend also lists dictionary names, so the
-/// UI font must cover Japanese. Rune embeds the face in the binary.
-pub const SANS_FONT: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/fonts/NotoSansJP-Regular.ttf"
-));
-pub const SERIF_FONT: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/fonts/NotoSerifJP-Regular.ttf"
-));
-
-// Rune's colours are linear-light; these are the sRGB design values decoded.
-const BG: Color = Color {
-    r: 0.009715,
-    g: 0.009715,
-    b: 0.009715,
-    a: 1.0,
-};
-const CARD: Color = Color {
-    r: 0.018478,
-    g: 0.018478,
-    b: 0.018478,
-    a: 1.0,
-};
-const TEXT: Color = Color {
-    r: 0.868899,
-    g: 0.868899,
-    b: 0.868899,
-    a: 1.0,
-};
-const MUTED: Color = Color {
-    r: 0.342392,
-    g: 0.342392,
-    b: 0.342392,
-    a: 1.0,
-};
-const ACCENT: Color = Color {
-    r: 0.046964,
-    g: 0.223414,
-    b: 0.748414,
-    a: 1.0,
-};
-const DANGER: Color = Color {
-    r: 0.65,
-    g: 0.12,
-    b: 0.12,
-    a: 1.0,
-};
+const NOTICES: &str = include_str!("../NOTICES.md");
+const LICENCE_INDEX: &str = include_str!("../assets/licenses/INDEX.txt");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Menu,
     Settings,
     Wizard,
+    Licences,
 }
 
 pub struct FrontendApp {
@@ -125,8 +79,6 @@ impl FrontendApp {
     /// image-sized window.
     fn open_dropped_images(&mut self, files: &[PathBuf]) {
         self.drop_error = None;
-        // Spawn the stable AppImage path when packaged; the cache binary it
-        // runs from lives inside the parent's transient mount.
         let exe = std::env::var_os("APPIMAGE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -136,7 +88,6 @@ impl FrontendApp {
             println!("[Drop] opening OCR window for {}", path.display());
             match Command::new(&exe).arg(path).spawn() {
                 Ok(mut child) => {
-                    // Reap the child without holding up the launcher.
                     std::thread::spawn(move || {
                         let _ = child.wait();
                     });
@@ -192,8 +143,6 @@ impl FrontendApp {
         let mut changed = false;
         if let Some(sw) = self.settings.as_mut() {
             changed |= sw.poll();
-            // Settings own the behaviour switches; keep the frontend's copy
-            // in step so a later save cannot write a stale value back.
             if sw.app_settings() != &self.app_settings {
                 self.app_settings = sw.app_settings().clone();
                 if let Err(e) = self.app_settings.save(&self.data_dir) {
@@ -222,75 +171,87 @@ impl SettingsHost for FrontendApp {
     }
 }
 
-fn app_view(s: &FrontendApp, cx: &mut Cx<FrontendApp>) -> El {
-    let _ = cx;
+fn app_view(s: &FrontendApp, _cx: &mut Cx<FrontendApp>) -> El {
+    let theme = theme::app_theme(true);
     let root = match s.screen {
-        Screen::Menu => menu_view(s),
+        Screen::Menu => menu_view(s, theme),
         Screen::Wizard => {
             let body = s
                 .settings
                 .as_ref()
                 .map(|w| w.wizard_view::<FrontendApp>())
-                .unwrap_or_else(|| text("Setup unavailable").color(MUTED));
-            col().w_full().h_full().fill(BG).child(body)
+                .unwrap_or_else(|| text("Setup unavailable").color(theme.text_secondary));
+            col().w_full().h_full().fill(theme.bg).child(body)
         }
         Screen::Settings => {
             let body = s
                 .settings
                 .as_ref()
                 .map(|w| w.view::<FrontendApp>())
-                .unwrap_or_else(|| text("Settings unavailable").color(MUTED));
+                .unwrap_or_else(|| text("Settings unavailable").color(theme.text_secondary));
             col()
                 .w_full()
                 .h_full()
-                .fill(BG)
+                .fill(theme.bg)
                 .child(
                     row()
                         .w_full()
-                        .px(12.0)
+                        .px(14.0)
                         .py(10.0)
                         .center_y()
-                        .child(back_button("← Back to Menu", |s: &mut FrontendApp| {
+                        .child(back_button(theme, "← Back to Menu", |s: &mut FrontendApp| {
                             s.back_to_menu()
                         })),
                 )
                 .child(el().w_full().grow(1.0).min_h(0.0).child(body))
         }
+        Screen::Licences => licences_view(theme, |s: &mut FrontendApp| s.back_to_menu()),
     };
 
     root.accepts_extensions(&["jpg", "jpeg", "png", "jxl", "webp"])
         .on_drop_files(|s: &mut FrontendApp, files, _tx| s.open_dropped_images(files))
 }
 
-fn menu_view(s: &FrontendApp) -> El {
+fn menu_view(s: &FrontendApp, theme: theme::Theme) -> El {
+    let accent = theme::app_accent(0, true);
     let title = text("Instant JP Dict")
-        .font(rune::tok::TextStyle::new(30.0, 700.0))
-        .color(TEXT);
+        .font(typography::APP_TITLE)
+        .color(theme.text);
     let subtitle = text("Japanese OCR overlay & dictionary lookup")
-        .font(type_::BODY)
-        .color(MUTED);
+        .font(typography::BODY)
+        .color(theme.text_secondary);
 
-    let settings_btn = button("Settings", ACCENT, |s: &mut FrontendApp| {
+    let settings_btn = menu_button(theme, accent, "Settings", true, |s: &mut FrontendApp| {
         s.open_settings()
     });
+    let licences_btn = menu_button(
+        theme,
+        accent,
+        "About & Licences",
+        false,
+        |s: &mut FrontendApp| {
+            s.screen = Screen::Licences;
+        },
+    );
 
     let mut menu = col()
         .w_full()
         .h_full()
         .padding(24.0)
-        .gap(8.0)
-        .fill(BG)
+        .gap(10.0)
+        .fill(theme.bg)
         .child(title)
         .child(subtitle)
-        .child(el().h(16.0))
+        .child(widgets::spacer(8.0))
         .child(settings_btn)
-        .child(drop_hint(|s: &mut FrontendApp| s.pick_images()));
+        .child(licences_btn)
+        .child(drop_hint(theme, |s: &mut FrontendApp| s.pick_images()));
 
     if let Some(error) = &s.drop_error {
         menu = menu.child(
             text(error.clone())
-                .font(type_::BODY)
-                .color(DANGER)
+                .font(typography::BODY)
+                .color(theme::error_color())
                 .wrap()
                 .w_full(),
         );
@@ -298,18 +259,15 @@ fn menu_view(s: &FrontendApp) -> El {
     menu
 }
 
-/// A small drag-and-drop affordance under the Settings button. Clicking it
-/// opens a file picker, which also works on Wayland (winit does not deliver
-/// file drags there).
-fn drop_hint(on_press: fn(&mut FrontendApp)) -> El {
-    // The arrow marks where files land; it is the drop target's own graphic,
-    // not a decoration beside a label.
+/// A small drag-and-drop affordance under the action buttons. Clicking it
+/// opens a file picker, which also works on Wayland.
+fn drop_hint(theme: theme::Theme, on_press: fn(&mut FrontendApp)) -> El {
     let icon = canvas(
         Shape::new()
-            .line([12.0, 4.0], [12.0, 15.0], 2.0, LineCap::Round, MUTED)
-            .line([8.0, 11.0], [12.0, 15.0], 2.0, LineCap::Round, MUTED)
-            .line([16.0, 11.0], [12.0, 15.0], 2.0, LineCap::Round, MUTED)
-            .line([5.0, 19.0], [19.0, 19.0], 2.0, LineCap::Round, MUTED)
+            .line([12.0, 4.0], [12.0, 15.0], 2.0, LineCap::Round, theme.text_secondary)
+            .line([8.0, 11.0], [12.0, 15.0], 2.0, LineCap::Round, theme.text_secondary)
+            .line([16.0, 11.0], [12.0, 15.0], 2.0, LineCap::Round, theme.text_secondary)
+            .line([5.0, 19.0], [19.0, 19.0], 2.0, LineCap::Round, theme.text_secondary)
             .view_box(24.0, 24.0),
     )
     .size(28.0, 28.0);
@@ -318,9 +276,13 @@ fn drop_hint(on_press: fn(&mut FrontendApp)) -> El {
         .role("button")
         .label("Drop or choose an image to OCR")
         .w_full()
-        .py(14.0)
-        .radius(8.0)
-        .hover(CARD)
+        .min_h(72.0)
+        .padding(12.0)
+        .radius(radius::CARD)
+        .fill(theme.card)
+        .border(1.0, theme.card_border)
+        .hover(theme.hover)
+        .press(theme.press)
         .cursor(rune::Cursor::Pointer)
         .on_press(on_press)
         .child(
@@ -331,67 +293,129 @@ fn drop_hint(on_press: fn(&mut FrontendApp)) -> El {
                 .child(icon)
                 .child(
                     text("Drop an image or click to choose one")
-                        .font(type_::BODY)
-                        .color(MUTED),
+                        .font(typography::BODY)
+                        .color(theme.text_secondary),
                 ),
         )
 }
 
-fn button(label: &str, fill: Color, on_press: fn(&mut FrontendApp)) -> El {
-    el().key(label.to_string())
+fn menu_button(
+    theme: theme::Theme,
+    accent: Color,
+    label: &'static str,
+    primary: bool,
+    on_press: fn(&mut FrontendApp),
+) -> El {
+    let fill = if primary { accent } else { theme.control_off };
+    let mut b = el()
+        .key(label)
         .role("button")
         .label(label)
         .w_full()
+        .min_h(theme::control::BUTTON_MIN_HEIGHT)
         .padding(12.0)
-        .radius(8.0)
+        .radius(radius::BUTTON)
         .fill(fill)
-        .hover(lighten(fill, 0.08))
-        .press(lighten(fill, 0.16))
+        .hover(theme.hover)
+        .press(theme.press)
         .cursor(rune::Cursor::Pointer)
         .center()
-        .on_press(on_press)
-        .child(
-            text(label.to_string())
-                .font(rune::tok::TextStyle::new(16.0, 500.0))
-                .color(Color::WHITE)
-                .a11y_hidden(),
-        )
+        .on_press(on_press);
+    if !primary {
+        b = b.border(1.0, theme.card_border);
+    }
+    b.child(
+        text(label)
+            .font(typography::BUTTON_STRONG)
+            .color(if primary { theme.knob } else { theme.text }),
+    )
 }
 
-fn back_button(label: &str, on_press: fn(&mut FrontendApp)) -> El {
+fn back_button(
+    theme: theme::Theme,
+    label: &'static str,
+    on_press: fn(&mut FrontendApp),
+) -> El {
     el().role("button")
         .label(label)
         .px(12.0)
-        .py(6.0)
-        .radius(6.0)
-        .hover(CARD)
+        .py(8.0)
+        .radius(radius::BUTTON)
+        .fill(theme.control_off)
+        .hover(theme.hover)
         .cursor(rune::Cursor::Pointer)
         .on_press(on_press)
         .child(
             text(label.to_string())
-                .font(type_::BODY)
-                .color(TEXT)
-                .a11y_hidden(),
+                .font(typography::BODY)
+                .color(theme.text),
         )
 }
 
-fn lighten(c: Color, amount: f32) -> Color {
-    Color {
-        r: (c.r + amount).min(1.0),
-        g: (c.g + amount).min(1.0),
-        b: (c.b + amount).min(1.0),
-        a: c.a,
-    }
+fn licences_view(theme: theme::Theme, on_back: fn(&mut FrontendApp)) -> El {
+    let notices = widgets::card_section(
+        Some("Notices (NOTICES.md)"),
+        &theme,
+        vec![
+            text(NOTICES.to_string())
+                .font(typography::SECTION)
+                .color(theme.text_secondary)
+                .w_full()
+                .wrap(),
+        ],
+    );
+    let index = widgets::card_section(
+        Some("Bundled licence index (assets/licenses/INDEX.txt)"),
+        &theme,
+        vec![
+            text(LICENCE_INDEX.to_string())
+                .font(typography::SECTION)
+                .color(theme.text_secondary)
+                .w_full()
+                .wrap(),
+        ],
+    );
+    col()
+        .w_full()
+        .h_full()
+        .fill(theme.bg)
+        .padding(16.0)
+        .gap(12.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .child(back_button(theme, "← Back to Menu", on_back))
+                .child(
+                    text("About & Licences")
+                        .font(typography::TITLE)
+                        .color(theme.text)
+                        .grow(1.0),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(notices)
+                .child(index),
+        )
 }
 
 fn app_poll(s: &mut FrontendApp, _t: f64, tx: &mut rune::Tx) -> bool {
-    // Keep polling settings import/install progress while the window sits idle.
-    tx.wake_after(Duration::from_millis(500));
+    // Keep polling settings import/install progress and slider drags.
+    tx.wake_after(Duration::from_millis(100));
     s.poll()
 }
 
 fn app_key(s: &mut FrontendApp, e: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
-    if matches!(s.screen, Screen::Settings | Screen::Wizard)
+    if matches!(s.screen, Screen::Settings | Screen::Wizard | Screen::Licences)
         && matches!(e.key, rune::Key::Escape)
     {
         if s.screen == Screen::Wizard {
@@ -405,17 +429,18 @@ fn app_key(s: &mut FrontendApp, e: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool 
 }
 
 pub fn run(db: Arc<DictionaryDatabase>, data_dir: PathBuf) -> anyhow::Result<()> {
-    static FONTS: &[&[u8]] = &[SANS_FONT, SERIF_FONT];
+    static FONTS: &[&[u8]] = &jpdict_ui::fonts::FONTS;
+    let face = AppSettings::load(&data_dir).overlay_font;
     let spec = AppSpec::<FrontendApp> {
         title: "Instant JP Dict",
-        size: (560.0, 300.0),
+        size: (560.0, 420.0),
         fonts: FONTS,
-        families: ("Noto Sans JP", "Noto Sans JP"),
+        families: jpdict_ui::fonts::families_for(face),
         poll: Some(app_poll),
         on_key: Some(app_key),
         ..AppSpec::new(
             "Instant JP Dict",
-            (560.0, 300.0),
+            (560.0, 420.0),
             || unreachable!("FrontendApp is built by App::init"),
             app_view,
         )

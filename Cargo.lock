@@ -1703,11 +1703,11 @@ dependencies = [
  "fontdue",
  "image",
  "jpdict-core",
+ "jpdict-ui",
  "jxl-oxide",
  "log",
  "rfd",
  "rune",
- "ttf-parser 0.21.1",
  "zbus 5.19.0",
 ]
 

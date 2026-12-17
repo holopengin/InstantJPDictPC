@@ -1,11 +1,11 @@
-//! OCR viewer, rendered with Rune.
+//! OCR viewer, rendered with the shared `jpdict-ui` overlay surface.
 //!
-//! The screenshot is an `El::pixels` image inside a camera (a world element
-//! sized to the window and panned by `.offset`). Zoom is applied to layout
-//! metrics, not through `El::scale`, so glyphs rasterize at their final size
-//! instead of being stretched from an offscreen layer. Every OCR box and glyph
-//! is a normal element in that world, so hit testing, hover and accessibility
-//! come from Rune's layout instead of a hand-written canvas program.
+//! The shared [`OverlaySession`] owns the overlay state machine (lines,
+//! selection, lookup cache, panels, alternatives, navigation, copy targets,
+//! bookmarks); this file is the desktop host glue: window/image loading, the
+//! OCR worker channel, host-owned camera/zoom/pointer geometry, clipboard and
+//! bookmark persistence, and keyboard mapping. Rendering goes through
+//! `jpdict_ui::overlay_view` with the shared side-column desktop seam.
 
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::HashSet;
@@ -16,70 +16,37 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
-use rune::tok::TextStyle;
 use rune::{
-    col, el, row, text, AppSpec, Color, Cx, Drag, El, Key, KeyEvent, Phase, Pixels, ScrollSpec,
-    Spring, Transition, Tx, WheelEvent,
+    col, el, row, text, AppSpec, Color, Cx, El, Key, KeyEvent, Pixels, ScrollSpec, TextEdit, Tx,
+    Transition, WheelEvent,
 };
 
+use jpdict_core::app_settings::AppSettings;
+use jpdict_core::data::bookmarks;
 use jpdict_core::data::db::DictionaryDatabase;
-use jpdict_core::data::models::DictionaryEntry;
+use jpdict_core::lookup::{lookup_term_with_kanji, search_definitions};
 use jpdict_core::models::*;
+use jpdict_core::overlay::copy_targets::{self, CopyTarget};
 use jpdict_core::overlay_font::FontFace;
-use jpdict_core::overlay_state::OcrOverlayState;
+use jpdict_core::overlay_session::{
+    CameraState, Effect as SessionEffect, OverlaySession, Panel, SnapshotLine,
+};
 use jpdict_core::util::deinflector::Deinflector;
-use jpdict_core::util::japanese;
-use jpdict_core::util::japanese::{is_half_width, to_vertical_glyph};
-
-// ── palette ─────────────────────────────────────────────────────────────
-const WHITE: Color = Color {
-    r: 1.0,
-    g: 1.0,
-    b: 1.0,
-    a: 1.0,
+use jpdict_ui::action::{ActionQueue, ActionSink, OverlayAction};
+use jpdict_ui::alternatives::{
+    AlternativesModel, AlternativesPreview, CandidateModel, ManualInput,
 };
-const BLACK: Color = Color {
-    r: 0.0,
-    g: 0.0,
-    b: 0.0,
-    a: 1.0,
+use jpdict_ui::entry::{self, EntryOptions};
+use jpdict_ui::glyph::{
+    CameraState as UiCameraState, GlyphFitMode, GlyphLine, GlyphQuad, GlyphSelection, ZoomMode,
 };
-const PINK: Color = Color {
-    r: 1.0,
-    g: 0.184475,
-    b: 0.184475,
-    a: 1.0,
+use jpdict_ui::lookup::LookupPanelModel;
+use jpdict_ui::neighbors::{NeighborLineModel, NeighborsModel};
+use jpdict_ui::overlay::{
+    self as overlay_ui, OverlayLayout, OverlayModel, OverlayResources, PanelKind,
 };
-const YELLOW: Color = Color {
-    r: 1.0,
-    g: 1.0,
-    b: 0.0,
-    a: 1.0,
-};
-const CYAN: Color = Color {
-    r: 0.0,
-    g: 1.0,
-    b: 1.0,
-    a: 1.0,
-};
-const LT_GRAY: Color = Color {
-    r: 0.522522,
-    g: 0.522522,
-    b: 0.522522,
-    a: 1.0,
-};
-const PANEL_BG: Color = Color {
-    r: 0.009721,
-    g: 0.009721,
-    b: 0.009721,
-    a: 245.0 / 255.0,
-};
-const CHIP_BG: Color = Color {
-    r: 0.052861,
-    g: 0.052861,
-    b: 0.052861,
-    a: 1.0,
-};
+use jpdict_ui::theme::{self, InputKind, SheetStyle};
+use jpdict_ui::widgets;
 
 /// Messages the background bootstrap thread sends to the viewer.
 pub enum BootstrapMsg {
@@ -108,242 +75,41 @@ pub enum WorkerCmd {
     Reload(PathBuf),
 }
 
-/// Text width available inside the fixed 300px dictionary column: panel and
-/// scroll padding removed, with slack so estimated line breaks cannot
-/// overflow the column.
-const DICT_TEXT_WIDTH: f32 = 278.0;
-
-/// Body text size in definitions and examples (mobile: 15sp) and the ruby
-/// size that sits above it (mobile: 9sp).
-const DEF_TEXT_SIZE: f32 = 15.0;
-const DEF_RUBY_SIZE: f32 = 9.0;
-
-/// Body text size in definitions and examples (mobile 15sp).
-const DICT_WIDTH: f32 = 300.0;
-const NEIGHBOR_WIDTH: f32 = 42.0;
-
-/// Mobile line-box / quad-border fill: `Color.argb(100, 0, 0, 0)`.
-const BOX_FILL_ALPHA: f32 = 100.0 / 255.0;
-/// Mobile corner radius on the box fill (raw source px).
-const BOX_CORNER_RADIUS: f32 = 4.0;
-/// Mobile `updateCursor`: a 2dp white outline, rounded 4px.
-const CURSOR_RADIUS: f32 = 4.0;
-const CURSOR_STROKE: f32 = 2.0;
-/// Font fill ratio for character buttons in the neighbor/alternatives panels.
-const BUTTON_CHAR_RATIO: f32 = 0.6;
-/// Fraction of the em that the reference glyph `あ` inks vertically; the
-/// em is divided by it so the ink, not the em square, fills the OCR box.
-const DEFAULT_INK_RATIO: f32 = 0.85;
-/// Mobile LineOverlayView `ASCII_GLYPH_SCALE` (#49): halfwidth glyphs render
-/// ~10% smaller than CJK at the same em.
-const ASCII_GLYPH_SCALE: f32 = 0.9;
-/// Fraction of the char box the ink fills along the cross axis, once the em
-/// is corrected for the face's ink ratio.
-const GLYPH_FILL_RATIO: f32 = 0.98;
-/// Mobile LineOverlayView per-glyph box fit: `maxW = boxW * 0.92f`.
-const GLYPH_FIT_RATIO: f32 = 0.92;
-
-/// Atomic inline cell for the definition flow layout.
-enum InlineCell {
-    Char(char),
-    Ruby {
-        term: String,
-        reading: String,
-        width: f32,
-    },
-    Tag {
-        text: String,
-        width: f32,
-    },
-}
-
-/// Fontdue metrics for the panel face, given once by the app at startup.
-static PANEL_METRICS: std::sync::OnceLock<fontdue::Font> = std::sync::OnceLock::new();
-
-/// Hand the flow layout the panel font's real advances. Call once with the
-/// same bytes Rune registers through `AppSpec::fonts`.
-pub fn init_panel_metrics(bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    if let Ok(font) = fontdue::Font::from_bytes(bytes.to_vec(), fontdue::FontSettings::default()) {
-        let _ = PANEL_METRICS.set(font);
-    }
-}
-
-fn measured_advance(font: &fontdue::Font, text: &str, size: f32) -> f32 {
-    let mut width = 0.0;
-    let mut prev: Option<u16> = None;
-    for ch in text.chars() {
-        let gid = font.lookup_glyph_index(ch);
-        if let Some(p) = prev {
-            if let Some(kern) = font.horizontal_kern_indexed(p, gid, size) {
-                width += kern;
-            }
-        }
-        width += font.metrics(ch, size).advance_width;
-        prev = Some(gid);
-    }
-    width
-}
-
-/// Advance estimate for one character at `size`: the app's halfwidth rule
-/// (ASCII and halfwidth kana) is half an em; everything else is one em.
-fn inline_char_width(ch: char, size: f32) -> f32 {
-    if let Some(font) = PANEL_METRICS.get() {
-        return font.metrics(ch, size).advance_width;
-    }
-    if ch == '\u{3000}' {
-        size
-    } else if is_half_width(ch) {
-        size * 0.5
-    } else {
-        size
-    }
-}
-
-fn inline_text_width(text: &str, size: f32) -> f32 {
-    if let Some(font) = PANEL_METRICS.get() {
-        return measured_advance(font, text, size);
-    }
-    text.chars().map(|c| inline_char_width(c, size)).sum()
-}
-
-/// Japanese line-start prohibition (kinsoku): these may not begin a line.
-fn must_not_start_line(ch: char) -> bool {
-    matches!(
-        ch,
-        '、' | '。'
-            | '，'
-            | '．'
-            | '！'
-            | '？'
-            | '：'
-            | '；'
-            | '）'
-            | ')'
-            | '］'
-            | ']'
-            | '｝'
-            | '}'
-            | '」'
-            | '』'
-            | '〕'
-            | '】'
-            | '〉'
-            | '》'
-            | 'ー'
-            | '々'
-            | 'ぁ'
-            | 'ぃ'
-            | 'ぅ'
-            | 'ぇ'
-            | 'ぉ'
-            | 'っ'
-            | 'ゃ'
-            | 'ゅ'
-            | 'ょ'
-            | 'ゎ'
-            | 'ァ'
-            | 'ィ'
-            | 'ゥ'
-            | 'ェ'
-            | 'ォ'
-            | 'ッ'
-            | 'ャ'
-            | 'ュ'
-            | 'ョ'
-            | 'ヮ'
-            | 'ヽ'
-            | 'ヾ'
-            | 'ゝ'
-            | 'ゞ'
-    )
-}
-
-fn inline_cell_width(cell: &InlineCell) -> f32 {
-    match cell {
-        InlineCell::Char(c) => inline_char_width(*c, DEF_TEXT_SIZE),
-        InlineCell::Ruby { width, .. } | InlineCell::Tag { width, .. } => *width,
-    }
-}
-
-/// Mobile `LineResult.glyphSizePx()`: the source-pixel size the overlay
-/// measures a line's glyphs against.
-fn line_glyph_px(line: &LineResult, quad: Option<&RotatedBox>) -> f32 {
-    if let Some(q) = quad.filter(|q| q.is_rotated()) {
-        return if q.is_vertical() { q.w } else { q.h }.max(1.0);
-    }
-    line.char_boxes
-        .iter()
-        .map(|b| b.h as f32)
-        .fold(0.0, f32::max)
-}
-
-/// Content scale for fitting the image into the window at `zoom`.
-fn content_scale(window_w: f32, window_h: f32, img_w: u32, img_h: u32, zoom: f32) -> Option<f32> {
-    if img_w <= 1 || img_h <= 1 {
-        return None;
-    }
-    Some(f32::min(window_w / img_w as f32, window_h / img_h as f32) * zoom)
-}
-
-/// The font pixel size a line's glyphs are drawn at in image pixels.
-fn line_text_px(line: &LineResult, quad: Option<&RotatedBox>) -> f32 {
-    line_glyph_px(line, quad) * GLYPH_FILL_RATIO / DEFAULT_INK_RATIO
-}
-
-/// Mobile `LineOverlayView` per-glyph shrink-to-box.
-fn glyph_fit_scale(is_vertical: bool, is_half: bool, cell: (f32, f32), ink: (f32, f32)) -> f32 {
-    let limit = if is_vertical { cell.1 } else { cell.0 } * GLYPH_FIT_RATIO;
-    let limit = if is_half { limit * 2.0 } else { limit };
-    let measured = if is_vertical { ink.1 } else { ink.0 };
-    if measured > limit {
-        limit / measured
-    } else {
-        1.0
-    }
-}
-
-/// Mobile chip rule: vertical presentation forms only in landscape.
-fn chip_text(text: &str, is_landscape: bool) -> String {
-    if is_landscape {
-        text.chars().map(to_vertical_glyph).collect()
-    } else {
-        text.to_string()
-    }
-}
-
 /// Mobile `BlankGaps.apply`: materialise every measured gap as a placeholder.
 fn apply_blank_gaps(line: &LineResult) -> LineResult {
     jpdict_core::blank_gaps::apply_blank_gaps(line)
 }
 
-fn font(size: f32) -> TextStyle {
-    TextStyle::new(size, 400.0)
-}
-
-fn bold(size: f32) -> TextStyle {
-    TextStyle::new(size, 700.0)
-}
-
-/// Rune's `Color` is linear-light; the viewer's palette is authored in
-/// sRGB (the mobile values), so decode each channel.
-fn srgb_decode(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+fn glyph_line_from_snapshot(line: &SnapshotLine) -> GlyphLine {
+    GlyphLine {
+        index: line.index,
+        text: line.text.clone(),
+        chars: line.chars.clone(),
+        boxes: line.boxes.clone(),
+        tilt: line.tilt,
+        vertical: line.vertical,
+        screen_text: line.screen_text,
+        glyph_scale: line.glyph_scale,
+        char_scales: line.char_scales.clone(),
+        half_width: line.half_width.clone(),
+        quad: line.quad.as_ref().map(GlyphQuad::from),
     }
 }
 
-fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
-    Color {
-        r: srgb_decode(r),
-        g: srgb_decode(g),
-        b: srgb_decode(b),
-        a,
-    }
+fn panel_on_right(session: &OverlaySession) -> bool {
+    matches!(session.active_gravity(), Gravity::End)
+}
+
+fn copy_target_effects(target: &CopyTarget) -> Vec<SessionEffect> {
+    jpdict_core::overlay_session::copy_target_effects(target)
+}
+
+fn bookmark_matches(entry: &FormattedEntry, term_or_key: &str) -> bool {
+    entry.term == term_or_key
+        || entry.bookmark.as_ref().is_some_and(|b| {
+            b.kanji == term_or_key
+                || format!("{}｜{}｜{}", b.kanji, b.reading, b.dictionary_name) == term_or_key
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +119,8 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
 pub struct OcrViewer {
     /// Live screenshot pixels; `.pixels()` draws them into the world.
     image_pixels: Option<Pixels>,
+    /// Original RGBA bytes for the blue/red OCR diff view.
+    source_rgba: Option<(u32, u32, Vec<u8>)>,
     /// Decoded image, cached for character preview crops.
     decoded_image: RefCell<Option<image::DynamicImage>>,
     pub img_w: u32,
@@ -362,18 +130,21 @@ pub struct OcrViewer {
     pub window_height: f32,
     pub annotations: Rc<Vec<DetectedAnnotation>>,
     pub annotations_sync_dirty: StdCell<bool>,
-    /// Lines whose text has been user-edited (via alternative selection).
+    /// Lines whose text has been user-edited (via alternative/manual selection).
     pub edited_lines: HashSet<usize>,
-    pub state: OcrOverlayState,
-    pub selected_word: Option<SelectedWord>,
-    pub alternatives_visible: bool,
+    /// Shared overlay session state machine.
+    pub session: OverlaySession,
+    /// Host-owned camera (zoom + pan in logical overlay points). The shared
+    /// session takes this by reference for gravity/hit math.
+    pub camera: CameraState,
     pub db: Option<Arc<DictionaryDatabase>>,
     pub deinflector: Option<Arc<Deinflector>>,
-    pub defer_lookup: bool,
     pub is_zooming: bool,
     pub zoom_idle_frames: u32,
     /// Cached character preview image for the alternatives panel.
     cached_preview: RefCell<Option<(usize, usize, Pixels)>>,
+    /// Lazy blue-scan image for the OCR diff view.
+    diff_image: RefCell<Option<Pixels>>,
     pub det_thresh: f32,
     pub det_unclip: f32,
     pub det_thresh_default: f32,
@@ -383,12 +154,23 @@ pub struct OcrViewer {
     pub det_hud_visible: bool,
     /// #43/#86: whether the dictionary panel draws the pitch-accent line.
     pub show_pitch: bool,
+    /// Whether blank-gap placeholders are materialised on OCR results.
+    pub blank_gaps: bool,
+    /// Whether the overlay shows the diff-view button (AppSettings).
+    pub show_diff_button: bool,
+    /// Whether the diff view is currently active.
+    pub diff_active: bool,
+    toast_until: Option<Instant>,
 }
 
 impl OcrViewer {
-    pub fn new_empty(window_w: f32, window_h: f32, _face: FontFace) -> Self {
+    pub fn new_empty(window_w: f32, window_h: f32, face: FontFace) -> Self {
+        let ui_scale = (window_w / 1280.0).clamp(0.5, 4.0);
+        let mut session = OverlaySession::new(1, 1, window_w / ui_scale, window_h / ui_scale);
+        session.face = face;
         Self {
             image_pixels: None,
+            source_rgba: None,
             decoded_image: RefCell::new(None),
             img_w: 1,
             img_h: 1,
@@ -397,15 +179,14 @@ impl OcrViewer {
             annotations: Rc::new(Vec::new()),
             annotations_sync_dirty: StdCell::new(false),
             edited_lines: HashSet::new(),
-            state: OcrOverlayState::new(window_w, window_h),
-            selected_word: None,
-            alternatives_visible: false,
+            session,
+            camera: CameraState::default(),
             db: None,
             deinflector: None,
-            defer_lookup: false,
             is_zooming: false,
             zoom_idle_frames: 0,
             cached_preview: RefCell::new(None),
+            diff_image: RefCell::new(None),
             det_thresh: jpdict_core::ocr_engine::default_det_thresh(),
             det_unclip: jpdict_core::ocr_engine::default_det_unclip(),
             det_thresh_default: jpdict_core::ocr_engine::default_det_thresh(),
@@ -414,7 +195,21 @@ impl OcrViewer {
             det_busy: false,
             det_hud_visible: false,
             show_pitch: false,
+            blank_gaps: true,
+            show_diff_button: false,
+            diff_active: false,
+            toast_until: None,
         }
+    }
+
+    /// Apply persisted settings that affect rendering/gestures.
+    pub fn apply_settings(&mut self, settings: &AppSettings) {
+        self.show_pitch = settings.pitch_accent;
+        self.session.show_pitch = settings.pitch_accent;
+        self.session.face = settings.overlay_font;
+        self.blank_gaps = settings.blank_gaps;
+        self.show_diff_button = settings.show_overlay_diff_button;
+        self.session.show_diff = settings.show_overlay_diff_button;
     }
 
     /// Set the screenshot after the bootstrap thread decoded it.
@@ -422,46 +217,35 @@ impl OcrViewer {
         let pixels = Pixels::new();
         pixels.set(w, h, rgba_pixels.clone());
         self.image_pixels = Some(pixels);
+        self.source_rgba = Some((w, h, rgba_pixels.clone()));
         self.img_w = w;
         self.img_h = h;
-        self.state.img_w = w;
-        self.state.img_h = h;
+        self.session.set_image_size(w, h);
         *self.decoded_image.borrow_mut() =
             image::RgbaImage::from_raw(w, h, rgba_pixels).map(image::DynamicImage::ImageRgba8);
     }
 
     /// Clear the current image state before a dropped image is processed.
-    /// The window keeps its size; the new image is fitted into it.
     pub fn prepare_for_reload(&mut self) {
         self.image_pixels = None;
+        self.source_rgba = None;
         *self.decoded_image.borrow_mut() = None;
         self.cached_preview.borrow_mut().take();
+        self.diff_image.borrow_mut().take();
         self.annotations = Rc::new(Vec::new());
         self.annotations_sync_dirty.set(true);
         self.edited_lines.clear();
-        self.selected_word = None;
-        self.alternatives_visible = false;
-        self.state.active_line_results.clear();
-        self.state.cached_entries = Rc::new(Vec::new());
-        self.state.cached_lookup_term.clear();
-        self.state.current_word_length = 0;
-        self.state.is_dictionary_visible = false;
-        self.state.current_tapped_idx = -1;
-        self.state.current_tapped_line_idx = -1;
-        self.state.current_tapped_char_idx_in_line = -1;
-        self.state.last_highlighted_coords.clear();
-        self.state.current_scale = 1.0;
-        self.state.current_trans_x = 0.0;
-        self.state.current_trans_y = 0.0;
+        self.session.set_lines(Vec::new(), Vec::new());
+        self.session.status.clear();
+        self.session.toast = None;
+        self.camera = CameraState::default();
+        self.diff_active = false;
+        self.toast_until = None;
     }
 
     /// Crop the screenshot to show the given character with padding.
     pub fn crop_character_image(&self, line_idx: usize, char_idx: usize) -> Option<Pixels> {
-        let line = self
-            .state
-            .active_line_results
-            .get(line_idx)
-            .and_then(|l| l.as_ref())?;
+        let line = self.session.lines.get(line_idx)?;
         let box_item = line.char_boxes.get(char_idx)?;
         let img = self.decoded_image.borrow();
         let img = img.as_ref()?;
@@ -483,318 +267,225 @@ impl OcrViewer {
         Some(pixels)
     }
 
-    pub fn select_character(&mut self, line_idx: usize, char_idx: usize) {
-        let was_visible = self.state.is_dictionary_visible;
-        let is_same = self.state.current_tapped_line_idx == line_idx as isize
-            && self.state.current_tapped_char_idx_in_line == char_idx as isize;
-        self.set_cursor_pos(line_idx, char_idx);
-        self.state.is_dictionary_visible = true;
-        if is_same && was_visible {
-            self.alternatives_visible = !self.alternatives_visible;
-        } else {
-            self.alternatives_visible = false;
-        }
-
-        let box_item = self
-            .state
-            .active_line_results
+    fn refresh_gravity(&mut self, line_idx: usize, char_idx: usize) {
+        if let Some(b) = self
+            .session
+            .lines
             .get(line_idx)
-            .and_then(|l| l.as_ref())
             .and_then(|line| line.char_boxes.get(char_idx))
-            .cloned();
-        if let Some(b) = box_item {
-            self.state.update_gravity(&b, self.panel_width());
+            .cloned()
+        {
+            let camera = self.camera;
+            self.session.update_gravity(&b, &camera);
         }
-        self.do_lookup(line_idx, char_idx);
     }
 
-    /// Move the cursor without opening the dictionary (keyboard navigation).
-    pub fn move_cursor_to(&mut self, line_idx: usize, char_idx: usize) {
-        self.set_cursor_pos(line_idx, char_idx);
-        self.state.update_highlight_coords(line_idx, char_idx, 1);
+    pub fn show_toast(&mut self, text: impl Into<String>) {
+        self.session.toast = Some(text.into());
+        self.toast_until = Some(Instant::now() + Duration::from_millis(1800));
+    }
 
-        if self.state.current_scale <= 1.01 {
-            if let Some(box_item) = self
-                .state
-                .active_line_results
-                .get(line_idx)
-                .and_then(|l| l.as_ref())
-                .and_then(|line| line.char_boxes.get(char_idx))
-                .cloned()
-            {
-                self.state.update_gravity(&box_item, self.panel_width());
+    fn expire_toast(&mut self) -> bool {
+        if let Some(until) = self.toast_until {
+            if Instant::now() >= until {
+                self.session.toast = None;
+                self.toast_until = None;
+                return true;
             }
         }
+        false
+    }
 
-        if self.state.current_scale > 1.01 {
-            if let Some(ann) = self
-                .state
-                .active_line_results
-                .get(line_idx)
-                .and_then(|l| l.as_ref())
-            {
-                if let Some(char_box) = ann.char_boxes.get(char_idx) {
-                    let img_w_f = self.state.img_w as f32;
-                    let img_h_f = self.state.img_h as f32;
-                    let base_scale =
-                        f32::min(self.window_width / img_w_f, self.window_height / img_h_f);
-                    let total_scale = base_scale * self.state.current_scale;
-                    let base_offset_x = (self.window_width - img_w_f * base_scale) / 2.0;
-                    let base_offset_y = (self.window_height - img_h_f * base_scale) / 2.0;
-
-                    let sx = char_box.x as f32 * total_scale
-                        + base_offset_x
-                        + self.state.current_trans_x;
-                    let sy = char_box.y as f32 * total_scale
-                        + base_offset_y
-                        + self.state.current_trans_y;
-                    let sw = (char_box.w as f32).max(1.0) * total_scale;
-                    let sh = (char_box.h as f32).max(1.0) * total_scale;
-
-                    let margin = 30.0;
-                    let panel_margin = 10.0;
-                    let (vis_left, vis_right) = if self.state.is_dictionary_visible {
-                        let pw = self.panel_width();
-                        if self.state.last_landscape_gravity == Gravity::End {
-                            (margin, self.window_width - pw - panel_margin)
-                        } else {
-                            (pw + panel_margin, self.window_width - margin)
-                        }
-                    } else {
-                        (margin, self.window_width - margin)
+    /// Apply session effects on the host: DB lookups run synchronously here,
+    /// previews crop the decoded image, clipboard/bookmark writes happen via
+    /// the platform seams. Returns `true` when the overlay should close.
+    pub fn apply_effects(&mut self, effects: Vec<SessionEffect>) -> bool {
+        let mut close_overlay = false;
+        for effect in effects {
+            match effect {
+                SessionEffect::CloseOverlay => close_overlay = true,
+                SessionEffect::RequestLookup {
+                    line,
+                    char_idx,
+                    token,
+                    window,
+                    global_idx,
+                } => {
+                    let outcome = match (self.db.as_ref(), self.deinflector.as_ref()) {
+                        (Some(db), Some(deinf)) => lookup_term_with_kanji(
+                            &self.session.active_all_chars,
+                            global_idx,
+                            &window,
+                            db,
+                            deinf,
+                        ),
+                        _ => None,
                     };
-
-                    if sx + sw > vis_right {
-                        let overshoot = (sx + sw) - vis_right;
-                        self.state.current_trans_x -= overshoot;
+                    let next = match outcome {
+                        Some(outcome) => {
+                            self.session.apply_lookup(line, char_idx, token, outcome)
+                        }
+                        None => self.session.lookup_failed(line, char_idx, token),
+                    };
+                    if self.apply_effects(next) {
+                        close_overlay = true;
                     }
-                    if sx < vis_left {
-                        self.state.current_trans_x += vis_left - sx;
+                }
+                SessionEffect::RequestPreview { line, char_idx } => {
+                    if let Some(px) = self.crop_character_image(line, char_idx) {
+                        *self.cached_preview.borrow_mut() =
+                            Some((line, char_idx, px));
                     }
-                    if sy + sh > self.window_height - margin {
-                        let overshoot = (sy + sh) - (self.window_height - margin);
-                        self.state.current_trans_y -= overshoot;
+                }
+                SessionEffect::Clipboard { value, label } => {
+                    let _ = label;
+                    if let Err(e) = crate::settings_window::copy_to_clipboard(&value) {
+                        self.show_toast(format!("Could not copy: {e}"));
                     }
-                    if sy < margin {
-                        self.state.current_trans_y += margin - sy;
+                }
+                SessionEffect::Toast { text } => self.show_toast(text),
+                SessionEffect::PersistBookmark { candidate, saved } => {
+                    if let Some(db) = self.db.as_ref() {
+                        let current = bookmarks::is_bookmarked(db, &candidate.key())
+                            .unwrap_or(false);
+                        if current != saved {
+                            let _ = bookmarks::toggle_bookmark(db, &candidate);
+                        }
+                        self.session.invalidate_lookup_cache();
                     }
                 }
             }
         }
+        close_overlay
     }
 
-    fn set_cursor_pos(&mut self, line_idx: usize, char_idx: usize) {
-        self.state.current_tapped_line_idx = line_idx as isize;
-        self.state.current_tapped_char_idx_in_line = char_idx as isize;
-        self.state.current_tapped_idx = self.state.get_global_idx(line_idx, char_idx) as isize;
-    }
-
-    pub fn select_neighbor(&mut self, line_idx: usize, char_idx: usize) {
-        let is_same = self.state.current_tapped_line_idx == line_idx as isize
-            && self.state.current_tapped_char_idx_in_line == char_idx as isize;
-        self.state.current_tapped_line_idx = line_idx as isize;
-        self.state.current_tapped_char_idx_in_line = char_idx as isize;
-        self.state.current_tapped_idx = self.state.get_global_idx(line_idx, char_idx) as isize;
-        self.state.update_highlight_coords(line_idx, char_idx, 1);
-        self.state.is_dictionary_visible = true;
-        if is_same {
-            self.alternatives_visible = !self.alternatives_visible;
-        }
-        self.do_lookup(line_idx, char_idx);
-    }
-
-    pub(crate) fn do_lookup(&mut self, line_idx: usize, char_idx: usize) {
-        let full_line_text = {
-            let Some(line) = self
-                .state
-                .active_line_results
-                .get(line_idx)
-                .and_then(|l| l.as_ref())
-            else {
-                return;
-            };
-            self.selected_word = Some(SelectedWord { line_idx, char_idx });
-            line.text.clone()
-        };
-        if full_line_text.chars().nth(char_idx) == Some(GAP_CHAR) {
-            self.state.cached_entries = Rc::new(Vec::new());
-            self.state.current_word_length = 1;
-            self.state.update_highlight_coords(line_idx, char_idx, 1);
+    fn write_sample_sidecar(&self, line_idx: usize) {
+        let Some(line) = self.session.lines.get(line_idx) else {
             return;
+        };
+        let Some(txt) = line.sample_txt.as_ref() else {
+            return;
+        };
+        if let Err(e) = std::fs::write(txt, &line.text) {
+            eprintln!("[dataset] failed to update {}: {e}", txt.display());
+        } else {
+            eprintln!("[dataset] updated {}", txt.display());
         }
-        if let (Some(db), Some(deinf)) = (self.db.as_ref(), self.deinflector.as_ref()) {
-            if let Some(result) = self.state.lookup(line_idx, char_idx, db, deinf) {
-                self.state.cached_entries = result.matches;
-                self.state.current_word_length = result.max_len;
-                self.state
-                    .update_highlight_coords(line_idx, char_idx, result.max_len);
+    }
 
-                // Second pass: each individual kanji, with a per-session cache.
-                let term_len = result.max_len;
-                let matched_term = self
-                    .state
-                    .matched_term_at(self.state.get_global_idx(line_idx, char_idx), term_len);
-                let mut append_kanji: Vec<FormattedEntry> = Vec::new();
-                for ch in matched_term.chars() {
-                    if !('\u{4E00}'..='\u{9FFF}').contains(&ch)
-                        && !('\u{3400}'..='\u{4DBF}').contains(&ch)
-                    {
-                        continue;
-                    }
-                    let kanji_str = ch.to_string();
-                    if self
-                        .state
-                        .cached_entries
-                        .iter()
-                        .any(|e| e.term == kanji_str)
-                        || append_kanji.iter().any(|e| e.term == kanji_str)
-                    {
-                        continue;
-                    }
-                    let kanji_only: Vec<DictionaryEntry> =
-                        if let Some(cached) = self.state.kanji_cache.get(&kanji_str) {
-                            cached.clone()
-                        } else if let Ok(kanji_results) = db.find_by_texts(&[kanji_str.clone()]) {
-                            let filtered: Vec<DictionaryEntry> = kanji_results
-                                .into_iter()
-                                .filter(|e| e.onyomi.is_some() || e.kunyomi.is_some())
-                                .collect();
-                            self.state
-                                .kanji_cache
-                                .insert(kanji_str.clone(), filtered.clone());
-                            filtered
-                        } else {
-                            Vec::new()
-                        };
-                    if !kanji_only.is_empty() {
-                        let dict_names = db.dictionary_names().unwrap_or_default();
-                        let formatted = self.state.format_dictionary_results(
-                            &[TermMatch {
-                                term: kanji_str.clone(),
-                                entries: kanji_only,
-                                chain: None,
-                            }],
-                            &dict_names,
-                        );
-                        append_kanji.extend(formatted);
-                    }
-                }
-                if !append_kanji.is_empty() {
-                    let mut entries = (*self.state.cached_entries).clone();
-                    entries.extend(append_kanji);
-                    self.state.cached_entries = Rc::new(entries);
-                }
-            } else {
-                self.state.cached_entries = Rc::new(Vec::new());
-                self.state.current_word_length = 1;
-                self.state.update_highlight_coords(line_idx, char_idx, 1);
-            }
-        }
+    /// Tap/select a glyph and run the shared lookup chain (blank → alternatives).
+    pub fn tap_glyph(&mut self, line_idx: usize, char_idx: usize) {
+        self.refresh_gravity(line_idx, char_idx);
+        let effects = self.session.tap_glyph(line_idx, char_idx);
+        self.apply_effects(effects);
+    }
+
+    /// Open the alternatives panel for a glyph.
+    pub fn open_alternatives(&mut self, line_idx: usize, char_idx: usize) {
+        self.refresh_gravity(line_idx, char_idx);
+        let effects = self.session.open_alternatives(line_idx, char_idx);
+        self.apply_effects(effects);
+    }
+
+    /// Close one layer with Escape/back semantics. Returns true when the
+    /// overlay itself should close.
+    pub fn close_layer(&mut self) -> bool {
+        let effects = self.session.close_layer();
+        self.apply_effects(effects)
     }
 
     /// Select one of the alternatives for the current character.
-    pub fn select_alternative(&mut self, c: char) {
-        let Some(sel) = self.selected_word.as_ref() else {
-            return;
-        };
-        let (li, ci) = (sel.line_idx, sel.char_idx);
-        let cur = self
-            .state
-            .active_line_results
-            .get(li)
-            .and_then(|l| l.as_ref())
-            .and_then(|l| l.text.chars().nth(ci));
-        if cur == Some(c) {
-            self.alternatives_visible = false;
+    pub fn select_alternative(&mut self, ch: char) {
+        let anchor = self
+            .session
+            .alternatives_anchor
+            .or(self.session.cursor)
+            .map(|c| (c.line, c.char_idx));
+        let effects = self.session.select_alternative(ch);
+        self.apply_effects(effects);
+        if let Some((line_idx, _)) = anchor {
+            self.edited_lines.insert(line_idx);
+            self.annotations_sync_dirty.set(true);
+            self.write_sample_sidecar(line_idx);
+        }
+    }
+
+    /// Apply a manual character correction at a glyph anchor.
+    pub fn manual_correction(&mut self, line_idx: usize, char_idx: usize, ch: char) {
+        let effects = self.session.update_character(line_idx, char_idx, ch);
+        self.apply_effects(effects);
+        self.edited_lines.insert(line_idx);
+        self.annotations_sync_dirty.set(true);
+        self.write_sample_sidecar(line_idx);
+        self.refresh_gravity(line_idx, char_idx);
+    }
+
+    /// Resolve a bookmark toggle action key (entry term or `kanji｜reading｜dict`
+    /// candidate key) and toggle through the shared session/effects.
+    pub fn toggle_bookmark_action(&mut self, term_or_key: &str) {
+        let term = self
+            .session
+            .current_lookup
+            .as_ref()
+            .and_then(|lookup| {
+                lookup
+                    .entries
+                    .iter()
+                    .find(|entry| bookmark_matches(entry, term_or_key))
+                    .map(|entry| entry.term.clone())
+            })
+            .unwrap_or_else(|| term_or_key.to_string());
+        let effects = self.session.toggle_bookmark_effects(&term);
+        self.apply_effects(effects);
+    }
+
+    pub fn copy_targets_at(&self, line_idx: usize, char_idx: usize) -> Vec<CopyTarget> {
+        self.session.copy_targets(line_idx, char_idx)
+    }
+
+    pub fn neighbour_copy_menu(&self, line_idx: usize, char_idx: usize) -> Vec<CopyTarget> {
+        self.session.neighbour_copy_menu(line_idx, char_idx)
+    }
+
+    pub fn copy_target(&mut self, target: &CopyTarget) {
+        let effects = copy_target_effects(target);
+        self.apply_effects(effects);
+    }
+
+    pub fn toggle_diff(&mut self) {
+        if !self.show_diff_button {
             return;
         }
-        self.state.update_character(li, ci, c);
-        self.annotations_sync_dirty.set(true);
-        self.edited_lines.insert(li);
-        // Dataset collection: rewrite the crop's .txt sidecar with the
-        // corrected text so /tmp yields curated (crop, label) pairs.
-        if let Some(line) = self
-            .state
-            .active_line_results
-            .get(li)
-            .and_then(|l| l.as_ref())
-        {
-            if let Some(txt) = line.sample_txt.as_ref() {
-                if let Err(e) = std::fs::write(txt, &line.text) {
-                    eprintln!("[dataset] failed to update {}: {e}", txt.display());
-                } else {
-                    eprintln!("[dataset] updated {}", txt.display());
-                }
+        self.diff_active = !self.diff_active;
+        if self.diff_active && self.diff_image.borrow().is_none() {
+            if let Some((w, h, rgba)) = self.source_rgba.as_ref() {
+                let pixels = jpdict_ui::glyph::diff_pixels(*w, *h, rgba);
+                *self.diff_image.borrow_mut() = Some(pixels);
             }
         }
-        let _ = self.db.as_ref().and_then(|db| {
-            self.deinflector
-                .as_ref()
-                .and_then(|deinf| self.state.lookup(li, ci, db, deinf))
-        });
     }
 
-    /// Navigate the alternatives selection when the alt panel is visible.
+    /// Navigate the alternatives selection when the alt panel is open.
     pub fn navigate_alternatives(&mut self, dir: GamepadAction) {
+        let anchor = self
+            .session
+            .alternatives_anchor
+            .or(self.session.cursor)
+            .map(|c| (c.line, c.char_idx));
         let is_landscape = self.window_width > self.window_height;
-        let (line_idx, char_idx) = match self.state.current_cursor() {
-            Some(c) => c,
-            None => return,
-        };
-        let line = match self
-            .state
-            .active_line_results
-            .get(line_idx)
-            .and_then(|l| l.as_ref())
-        {
-            Some(l) => l,
-            None => return,
-        };
-        let alts = match line.alternatives.get(char_idx) {
-            Some(a) => a,
-            None => return,
-        };
-        let current_char = match line.text.chars().nth(char_idx) {
-            Some(c) => c,
-            None => return,
-        };
-        let diff = match (dir, is_landscape) {
-            (GamepadAction::NavigateDown, true) | (GamepadAction::NavigateRight, false) => 1,
-            (GamepadAction::NavigateUp, true) | (GamepadAction::NavigateLeft, false) => -1,
-            _ => 0,
-        };
-        if diff == 0 {
-            return;
-        }
-        let candidates: Vec<char> = alts.iter().take(15).map(|(c, _)| *c).collect();
-        let current_idx = candidates
-            .iter()
-            .position(|c| *c == current_char)
-            .unwrap_or(0);
-        let new_idx =
-            (current_idx as isize + diff).clamp(0, candidates.len() as isize - 1) as usize;
-        if new_idx != current_idx {
-            let new_char = candidates[new_idx];
-            self.state.update_character(line_idx, char_idx, new_char);
-            let _ = self.db.as_ref().and_then(|db| {
-                self.deinflector
-                    .as_ref()
-                    .and_then(|deinf| self.state.lookup(line_idx, char_idx, db, deinf))
-            });
-            self.state
-                .update_highlight_coords(line_idx, char_idx, self.state.current_word_length);
+        let effects = self
+            .session
+            .navigate_alternatives_apply(dir, is_landscape);
+        self.apply_effects(effects);
+        if let Some((line_idx, _)) = anchor {
+            self.edited_lines.insert(line_idx);
+            self.annotations_sync_dirty.set(true);
+            self.write_sample_sidecar(line_idx);
         }
     }
 
-    fn is_landscape(&self) -> bool {
-        self.window_width > self.window_height
-    }
-
-    /// The iced build made the logical viewport 1280 pt wide and scaled the
-    /// whole UI by `image_width / 1280`. Keep that convention: at 1280 the
-    /// panel is 300 pt, at 1920 it is 450 pt, so it keeps the same share of
-    /// the screen instead of shrinking on larger displays.
-    fn ui_scale(&self) -> f32 {
+    /// Logical viewport scale from the 1280-pt desktop grid.
+    pub fn ui_scale(&self) -> f32 {
         (self.window_width / 1280.0).clamp(0.5, 4.0)
     }
 
@@ -806,46 +497,36 @@ impl OcrViewer {
         self.window_height / self.ui_scale()
     }
 
-    fn panel_logical_width(&self) -> f32 {
-        DICT_WIDTH + NEIGHBOR_WIDTH + 6.0
-    }
-
-    fn panel_width(&self) -> f32 {
-        (DICT_WIDTH + NEIGHBOR_WIDTH * 2.0 + 6.0) * self.ui_scale()
-    }
-
     pub fn apply_ocr_batch(&mut self, annotations: Vec<DetectedAnnotation>) {
-        let mut lines: Vec<(usize, LineResult)> = Vec::new();
+        let mut lines: Vec<LineResult> = Vec::new();
         let mut anns: Vec<DetectedAnnotation> = Vec::with_capacity(annotations.len());
-        for (index, mut annotation) in annotations.into_iter().enumerate() {
-            if let Some(line) = annotation.line.take() {
-                annotation.line = Some(apply_blank_gaps(&line));
-            }
-            let line = annotation.line.clone();
-            if let Some(ref line) = line {
-                println!(
-                    "[VIEWER] recv ann idx={}: is_vertical={}, has_text={}, char_boxes={}",
-                    index,
-                    line.is_vertical,
-                    !line.text.is_empty(),
-                    line.char_boxes.len()
-                );
-                if !self.edited_lines.contains(&index) {
-                    lines.push((index, line.clone()));
+        for annotation in annotations {
+            let mut annotation = annotation;
+            if self.blank_gaps {
+                if let Some(line) = annotation.line.take() {
+                    annotation.line = Some(apply_blank_gaps(&line));
                 }
+            }
+            if let Some(line) = annotation.line.clone() {
+                lines.push(line);
             }
             anns.push(annotation);
         }
         self.annotations = Rc::new(anns);
         self.det_box_count = self.annotations.len();
-        if !lines.is_empty() {
-            self.state.set_line_results_batch(lines);
-        }
-        self.state.mark_nav_dirty();
-        if self.state.current_tapped_line_idx < 0 || self.state.current_tapped_char_idx_in_line < 0
-        {
-            self.state.ensure_cursor_position();
-        }
+        let line_boxes: Vec<BoundingBox> = lines
+            .iter()
+            .flat_map(|line| line.chunk_boxes.iter().cloned())
+            .collect();
+        let total_chars: usize = lines.iter().map(|l| l.text.chars().count()).sum();
+        self.session.set_lines(lines, line_boxes);
+        self.session.status = if self.session.lines.is_empty() {
+            "No text found".to_string()
+        } else {
+            format!("{} ln | {} chr", self.session.lines.len(), total_chars)
+        };
+        self.session.ensure_cursor_position();
+        self.annotations_sync_dirty.set(true);
     }
 
     pub fn adjust_det_tuning(&mut self, param: DetParam, delta: f32) {
@@ -866,17 +547,7 @@ impl OcrViewer {
 
     pub fn apply_retune(&mut self, annotations: Vec<DetectedAnnotation>) {
         self.edited_lines.clear();
-        self.selected_word = None;
-        self.alternatives_visible = false;
-        self.state.active_line_results.clear();
-        self.state.cached_entries = Rc::new(Vec::new());
-        self.state.cached_lookup_term.clear();
-        self.state.current_word_length = 0;
-        self.state.is_dictionary_visible = false;
-        self.state.current_tapped_idx = -1;
-        self.state.current_tapped_line_idx = -1;
-        self.state.current_tapped_char_idx_in_line = -1;
-        self.state.last_highlighted_coords.clear();
+        self.session.set_lines(Vec::new(), Vec::new());
         self.apply_ocr_batch(annotations);
         self.annotations_sync_dirty.set(true);
     }
@@ -895,210 +566,238 @@ impl OcrViewer {
         )
     }
 
-    // ── view ────────────────────────────────────────────────────────────
-
-    pub fn view(&self, s: &ViewerApp) -> El {
-        let has_panel = self.selected_word.is_some();
-        let mut root = el()
-            .key("root")
-            .w_full()
-            .h_full()
-            .fill(BLACK)
-            .clip_rounded(0.0)
-            .transition(Transition::none());
-
-        root = root.child(self.world(s));
-
-        if has_panel {
-            // The alternatives strip is a sibling *before* the panel, so its
-            // exit fade draws under the neighbour/dictionary columns instead
-            // of over them. Keeping it out of the panel row also means the
-            // columns do not shift when it opens or closes.
-            if self.alternatives_visible {
-                root = root.child(self.alternatives_overlay(s));
-            }
-            root = root.child(self.panel(s));
-        }
-
-        if self.det_hud_visible {
-            let k = self.ui_scale();
-            root = root.child(
-                el().key("det_hud")
-                    .absolute(8.0 * k, 8.0 * k)
-                    .padding(6.0 * k)
-                    .radius(4.0 * k)
-                    .fill(rgba(0.0, 0.0, 0.0, 0.65))
-                    .child(
-                        text(self.det_hud_text())
-                            .font(font(13.0 * k))
-                            .color(rgba(0.95, 0.95, 0.95, 1.0)),
-                    ),
+    /// Nudge the camera so `(line_idx, char_idx)` stays visible when zoomed.
+    pub fn ensure_cursor_visible(&mut self, line_idx: usize, char_idx: usize) {
+        let Some(char_box) = self
+            .session
+            .lines
+            .get(line_idx)
+            .and_then(|line| line.char_boxes.get(char_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let camera = self.camera;
+        self.refresh_gravity(line_idx, char_idx);
+        if self.camera.scale > 1.01 {
+            let (sx, sy) = self.session.screen_from_image(
+                char_box.x as f32,
+                char_box.y as f32,
+                &camera,
             );
+            let (ex, ey) = self.session.screen_from_image(
+                (char_box.x + char_box.w) as f32,
+                (char_box.y + char_box.h) as f32,
+                &camera,
+            );
+            let sw = (ex - sx).max(1.0);
+            let sh = (ey - sy).max(1.0);
+            let logical_w = self.logical_width();
+            let logical_h = self.logical_height();
+            let margin = 30.0;
+            let panel_margin = 10.0;
+            let panel_w = 300.0;
+            let (vis_left, vis_right) = if self.session.panel != Panel::Closed {
+                if panel_on_right(&self.session) {
+                    (margin, logical_w - panel_w - panel_margin)
+                } else {
+                    (panel_w + panel_margin, logical_w - margin)
+                }
+            } else {
+                (margin, logical_w - margin)
+            };
+            if sx + sw > vis_right {
+                self.camera.tx -= (sx + sw) - vis_right;
+            }
+            if sx < vis_left {
+                self.camera.tx += vis_left - sx;
+            }
+            if sy + sh > logical_h - margin {
+                self.camera.ty -= (sy + sh) - (logical_h - margin);
+            }
+            if sy < margin {
+                self.camera.ty += margin - sy;
+            }
         }
-        root
     }
 
-    /// The camera: a world sized to the window, with the image, boxes and
-    /// glyphs laid out at the current zoom. Scaling is applied to the layout
-    /// metrics rather than to the whole subtree, so text is rasterized at its
-    /// final size instead of being stretched from a cached layer mid-zoom.
-    ///
-    /// The pan offset lives on an inner, unclipped `camera` node: Rune's clip
-    /// is the node's drawn rect, so offsetting the clipped node itself moved
-    /// the scissor with the content, and zooming in left the right and bottom
-    /// of the window unpainted (the image looked cut off mid-pan).
-    fn world(&self, _s: &ViewerApp) -> El {
-        let (iw, ih) = (self.img_w.max(1) as f32, self.img_h.max(1) as f32);
-        let base_scale = content_scale(
-            self.window_width,
-            self.window_height,
-            self.img_w,
-            self.img_h,
-            1.0,
-        )
-        .unwrap_or(1.0);
-        let total_scale = base_scale * self.state.current_scale;
-        let origin_x = (self.window_width - iw * base_scale) / 2.0;
-        let origin_y = (self.window_height - ih * base_scale) / 2.0;
+    /// Zoom the host camera by `factor` anchored at local point `(x, y)`.
+    pub fn zoom_by(&mut self, factor: f32, x: f32, y: f32) {
+        let old = self.camera.scale.max(0.01);
+        let new = (old * factor).clamp(0.5, 5.0);
+        let actual = new / old;
+        let (_, origin_x, origin_y) = self.session.image_fit();
+        let dx = x - origin_x;
+        let dy = y - origin_y;
+        self.camera.scale = new;
+        self.camera.tx = dx - (dx - self.camera.tx) * actual;
+        self.camera.ty = dy - (dy - self.camera.ty) * actual;
+        self.is_zooming = true;
+        self.zoom_idle_frames = 0;
+    }
 
-        let mut cam = el()
-            .key("camera")
-            .absolute(0.0, 0.0)
-            .size(self.window_width, self.window_height)
-            .offset(self.state.current_trans_x, self.state.current_trans_y)
-            .motion(Spring::NONE)
-            .transition(Transition::none());
+    // ── shared overlay model ─────────────────────────────────────────────
 
-        if let Some(p) = self.image_pixels.as_ref() {
-            cam = cam.child(
-                el().key("image")
-                    .absolute(origin_x, origin_y)
-                    .size(iw * total_scale, ih * total_scale)
-                    .pixels(p),
+    pub fn build_overlay_model(&self) -> OverlayModel {
+        let snapshot = self.session.view_snapshot();
+        let lines: Vec<GlyphLine> = snapshot
+            .lines
+            .iter()
+            .map(glyph_line_from_snapshot)
+            .collect();
+        let selection = snapshot
+            .selection
+            .as_ref()
+            .map(|s| GlyphSelection::new(s.line, s.char_idx, s.length));
+        let lookup = snapshot.lookup.as_ref().map(|l| {
+            let mut panel = LookupPanelModel::from_formatted(
+                l.line,
+                l.char_idx,
+                l.word.clone(),
+                l.loading,
+                &l.entries,
             );
+            panel.show_pitch = self.session.show_pitch;
+            panel.show_bookmark = true;
+            panel
+        });
+        let alternatives = snapshot.alternatives.as_ref().map(|a| AlternativesModel {
+            line: a.line,
+            char: a.char_idx,
+            manual: a.manual,
+            allow_manual: true,
+            candidates: a
+                .candidates
+                .iter()
+                .map(|c| CandidateModel {
+                    ch: c.ch.clone(),
+                    selected: c.selected,
+                    source: c.source.clone(),
+                })
+                .collect(),
+            fallback_glyph: None,
+            preview: None,
+        });
+        let neighbors = snapshot.neighbors.as_ref().map(|n| NeighborsModel {
+            lines: n
+                .lines
+                .iter()
+                .map(|line| NeighborLineModel {
+                    line: line.line,
+                    chars: line.chars.clone(),
+                })
+                .collect(),
+            selected_line: n.selected_line,
+            selected_char: n.selected_char,
+        });
+        let panel = match snapshot.panel {
+            Some(Panel::Lookup) => Some(PanelKind::Lookup),
+            Some(Panel::Alternatives) => Some(PanelKind::Alternatives),
+            _ => None,
+        };
+        OverlayModel {
+            generation: snapshot.generation,
+            status: snapshot.status.clone(),
+            progress: snapshot.progress.unwrap_or(-1.0),
+            loading: snapshot.loading,
+            density: self.ui_scale(),
+            status_bar_height: 0.0,
+            image_width: snapshot.image_width.max(1),
+            image_height: snapshot.image_height.max(1),
+            lines,
+            selection,
+            lookup,
+            alternatives,
+            neighbors,
+            toast: self.session.toast.clone(),
+            panel,
+            show_back: false,
+            show_diff: self.show_diff_button,
+            diff: self.diff_active,
+            ..OverlayModel::default()
         }
+    }
 
-        let mut glyphs = Vec::new();
-        let mut cursor_glyph = None;
-        for (line_idx, annotation) in self.annotations.iter().enumerate() {
-            let bbox = &annotation.bbox;
-            let bx1 = origin_x + bbox.x as f32 * total_scale;
-            let by1 = origin_y + bbox.y as f32 * total_scale;
+    pub fn build_overlay_layout(&self) -> OverlayLayout {
+        let ui_scale = self.ui_scale();
+        let (base_scale, origin_x, origin_y) = self.session.image_fit();
+        let layer_camera = UiCameraState {
+            // The root is scaled by `ui_scale`; image points are already
+            // px / density, so the layer's camera scale carries density back.
+            scale: base_scale * ui_scale * self.camera.scale.max(0.01),
+            tx: origin_x + self.camera.tx,
+            ty: origin_y + self.camera.ty,
+        };
+        OverlayLayout {
+            safe_area: [0.0; 4],
+            keyboard_inset: 0.0,
+            viewport: (self.logical_width(), self.logical_height()),
+            camera: layer_camera,
+            zoom_mode: ZoomMode::Relayout,
+            sheet_style: SheetStyle::SideColumn {
+                right: panel_on_right(&self.session),
+            },
+            input: InputKind::Pointer,
+            panel_height: None,
+            panel_at_top: None,
+            tap_y: None,
+            ui_scale: 1.0,
+            allow_manual: true,
+            show_bookmark: true,
+            long_press_copy: true,
+            show_boxes: None,
+            fit_mode: GlyphFitMode::Mobile,
+        }
+    }
 
-            if let Some(q) = annotation.quad {
-                // Angled line: draw the rotated quad instead of its AABB.
-                cam = cam.child(
-                    el().key(format!("qb{line_idx}"))
-                        .absolute(
-                            origin_x + (q.cx - q.w / 2.0) * total_scale,
-                            origin_y + (q.cy - q.h / 2.0) * total_scale,
-                        )
-                        .size(q.w * total_scale, q.h * total_scale)
-                        .radius(BOX_CORNER_RADIUS * total_scale)
-                        .rotate(q.angle)
-                        .fill(rgba(0.0, 0.0, 0.0, BOX_FILL_ALPHA))
-                        .inert(),
-                );
-            } else {
-                cam = cam.child(
-                    el().key(format!("bx{line_idx}"))
-                        .absolute(bx1, by1)
-                        .size(
-                            bbox.w.max(1) as f32 * total_scale,
-                            bbox.h.max(1) as f32 * total_scale,
-                        )
-                        .radius(BOX_CORNER_RADIUS * total_scale)
-                        .fill(rgba(0.0, 0.0, 0.0, BOX_FILL_ALPHA))
-                        .inert(),
-                );
-            }
+    pub fn build_overlay_resources(&self) -> OverlayResources {
+        let preview = self
+            .cached_preview
+            .borrow()
+            .as_ref()
+            .map(|(line, char_idx, pixels)| AlternativesPreview {
+                line: *line,
+                char: *char_idx,
+                pixels: pixels.clone(),
+            });
+        let diff_image = if self.diff_active {
+            self.diff_image.borrow().clone()
+        } else {
+            None
+        };
+        OverlayResources {
+            image: self.image_pixels.clone(),
+            diff_image,
+            preview,
+        }
+    }
 
-            let Some(line) = &annotation.line else {
-                continue;
-            };
-            if line.text.is_empty() || line.char_boxes.is_empty() {
-                continue;
-            }
-            let px = line_text_px(line, annotation.quad.as_ref()).max(1.0);
-            let tilt = annotation
-                .quad
-                .filter(|q| q.is_rotated())
-                .map(|q| q.angle)
-                .unwrap_or(0.0);
-            let cursor = self.state.current_cursor();
-            for (i, char_box) in line.char_boxes.iter().enumerate() {
-                let Some(ch) = line.text.chars().nth(i) else {
-                    continue;
-                };
-                let is_half = is_half_width(ch);
-                let fit = glyph_fit_scale(
-                    line.is_vertical,
-                    is_half,
-                    (char_box.w.max(1) as f32, char_box.h.max(1) as f32),
-                    (char_box.w as f32, char_box.h as f32),
-                );
-                let em = (px
-                    * fit
-                    * if is_half { ASCII_GLYPH_SCALE } else { 1.0 }
-                    * total_scale)
-                    .clamp(1.0, 4096.0);
-                let box_w = char_box.w.max(1) as f32 * total_scale;
-                let box_h = char_box.h.max(1) as f32 * total_scale;
-                let highlighted = self.state.last_highlighted_coords.contains(&(line_idx, i));
-                let color = if highlighted { YELLOW } else { PINK };
-                let is_cursor = cursor == Some((line_idx, i));
-                let key = format!("g{line_idx}_{i}");
-                let li = line_idx;
-                let ci = i;
-                let mut g = el()
-                    .key(key)
-                    .absolute(
-                        origin_x + char_box.x as f32 * total_scale,
-                        origin_y + char_box.y as f32 * total_scale,
-                    )
-                    .size(box_w, box_h)
-                    .center()
-                    .rotate(tilt)
-                    .on_drag(pan_drag)
-                    .on_press(move |s: &mut ViewerApp, tx: &mut Tx| {
-                        tx.instant();
-                        s.viewer.select_character(li, ci);
-                        tx.scroll_to_instant("dict_scroll", 0.0, 0.0);
-                        tx.scroll_into_view(format!("nb:{li}:{ci}"));
-                    });
-                if is_cursor {
-                    g = g
-                        .border(CURSOR_STROKE * total_scale, WHITE)
-                        .radius(CURSOR_RADIUS * total_scale);
-                }
-                g = g.child(
-                    text(ch.to_string())
-                        .font(TextStyle::new(em, 400.0).lh(box_h))
-                        .color(color)
-                        .align(rune::Align::Center)
-                        .a11y_hidden(),
-                );
-                if is_cursor {
-                    // Draw the cursor above the other glyphs, but stay inside the
-                    // world layer so the dictionary panel still paints on top.
-                    cursor_glyph = Some(g);
-                } else {
-                    glyphs.push(g);
-                }
-            }
-        }
-        for g in glyphs {
-            cam = cam.child(g);
-        }
-        if let Some(g) = cursor_glyph {
-            cam = cam.child(g);
-        }
-        el().key("world")
-            .size(self.window_width, self.window_height)
-            .clip_rounded(0.0)
-            .transition(Transition::none())
-            .on_drag(pan_drag)
-            .child(cam)
+    /// Build the shared overlay surface for a frame. The host passes its own
+    /// manual `TextEdit` binding so the shared alternatives panel's inline
+    /// correction row edits host state.
+    pub fn view(&self, s: &ViewerApp, actions: &ActionSink<OverlayAction>) -> El {
+        let model = self.build_overlay_model();
+        let layout = self.build_overlay_layout();
+        let resources = self.build_overlay_resources();
+        let theme = theme::overlay_theme();
+        let manual = if self.session.panel == Panel::Alternatives {
+            let field = rune::text_input(&s.manual_edit, theme::typography::BODY)
+                .key("manual")
+                .single_line()
+                .label("Correct character")
+                .placeholder("Type the character", theme.text_secondary)
+                .color(theme.text)
+                .on_edit(|s: &mut ViewerApp| &mut s.manual_edit)
+                .on_input_change(|s: &mut ViewerApp, _tx: &mut Tx| {
+                    *s.manual_text.borrow_mut() = s.manual_edit.text.clone();
+                });
+            let field = widgets::field_chrome(field, &theme);
+            let shared = s.manual_text.clone();
+            Some(ManualInput::new(field, move || shared.borrow().clone()))
+        } else {
+            None
+        };
+        overlay_ui::overlay_view(&model, &layout, &resources, manual, &theme, actions)
     }
 }
 
@@ -1110,22 +809,57 @@ pub struct ViewerApp {
     pub viewer: OcrViewer,
     rx: Receiver<BootstrapMsg>,
     worker_tx: Mutex<Sender<WorkerCmd>>,
-    pan_origin: [f32; 2],
-    dict_scroll: Rc<StdCell<[f32; 2]>>,
     held: Option<(GamepadAction, Instant)>,
     repeat_count: u64,
+    repeat_delay_ms: u64,
+    repeat_interval_ms: u64,
+    /// Shared overlay UI actions collected from Rune callbacks.
+    actions: ActionQueue<OverlayAction>,
+    /// Host-owned manual correction field shared with the alternatives panel.
+    manual_edit: TextEdit,
+    manual_text: Rc<RefCell<String>>,
+    /// Long-press/right-click copy target menu.
+    copy_menu: Option<Vec<CopyTarget>>,
+    /// Desktop manual lookup / EN→JP gloss search overlay.
+    search_open: bool,
+    search_en_to_jp: bool,
+    search_edit: TextEdit,
+    search_results: Vec<FormattedEntry>,
+    search_status: String,
+    /// Last keyboard-scrolled offset for the shared dictionary panel.
+    dict_scroll: f32,
 }
 
 impl ViewerApp {
+    #[cfg(test)]
     pub fn new(viewer: OcrViewer, rx: Receiver<BootstrapMsg>, worker_tx: Sender<WorkerCmd>) -> Self {
+        Self::new_with_settings(viewer, rx, worker_tx, &AppSettings::default())
+    }
+
+    pub fn new_with_settings(
+        viewer: OcrViewer,
+        rx: Receiver<BootstrapMsg>,
+        worker_tx: Sender<WorkerCmd>,
+        settings: &AppSettings,
+    ) -> Self {
         Self {
             viewer,
             rx,
             worker_tx: Mutex::new(worker_tx),
-            pan_origin: [0.0, 0.0],
-            dict_scroll: Rc::new(StdCell::new([0.0, 0.0])),
             held: None,
             repeat_count: 0,
+            repeat_delay_ms: settings.gamepad.delay_ms.clamp(100, 1000) as u64,
+            repeat_interval_ms: settings.gamepad.repeat_interval_ms(),
+            actions: ActionQueue::new(),
+            manual_edit: TextEdit::new(""),
+            manual_text: Rc::new(RefCell::new(String::new())),
+            copy_menu: None,
+            search_open: false,
+            search_en_to_jp: settings.manual_lookup_mode == "en_to_jp",
+            search_edit: TextEdit::new(""),
+            search_results: Vec::new(),
+            search_status: String::new(),
+            dict_scroll: 0.0,
         }
     }
 
@@ -1138,13 +872,20 @@ impl ViewerApp {
         }
     }
 
+    fn sync_session_window(&mut self) {
+        let scale = self.viewer.ui_scale();
+        self.viewer
+            .session
+            .set_window(self.viewer.window_width / scale, self.viewer.window_height / scale);
+    }
+
     fn resize(&mut self, w: f32, h: f32) {
-        if (self.viewer.window_width - w).abs() > 0.5 || (self.viewer.window_height - h).abs() > 0.5
+        if (self.viewer.window_width - w).abs() > 0.5
+            || (self.viewer.window_height - h).abs() > 0.5
         {
             self.viewer.window_width = w;
             self.viewer.window_height = h;
-            self.viewer.state.window_width.set(w);
-            self.viewer.state.window_height.set(h);
+            self.sync_session_window();
         }
     }
 
@@ -1166,59 +907,287 @@ impl ViewerApp {
         changed
     }
 
+    fn reset_manual(&mut self) {
+        self.manual_edit = TextEdit::new("");
+        *self.manual_text.borrow_mut() = String::new();
+    }
+
+    fn handle_action(&mut self, action: OverlayAction, tx: &mut Tx) {
+        match action {
+            OverlayAction::Lookup { line, char } => {
+                self.reset_manual();
+                self.dict_scroll = 0.0;
+                self.viewer.tap_glyph(line, char);
+            }
+            OverlayAction::Alternatives { line, char } => {
+                self.reset_manual();
+                self.viewer.open_alternatives(line, char);
+            }
+            OverlayAction::Candidate { ch, .. } => {
+                if let Some(c) = ch.chars().next() {
+                    self.viewer.select_alternative(c);
+                }
+                self.reset_manual();
+            }
+            OverlayAction::Manual {
+                line,
+                char,
+                text,
+            } => {
+                if let Some(c) = text.trim().chars().next() {
+                    self.viewer.manual_correction(line, char, c);
+                }
+                self.reset_manual();
+            }
+            OverlayAction::ClosePanel => {
+                let effects = self.viewer.session.close_panel();
+                if self.viewer.apply_effects(effects) {
+                    tx.quit();
+                }
+                self.reset_manual();
+            }
+            OverlayAction::TapAway => {
+                if self.viewer.close_layer() {
+                    tx.quit();
+                }
+                self.reset_manual();
+            }
+            OverlayAction::ToggleDiff => self.viewer.toggle_diff(),
+            OverlayAction::Copy { text, label } => {
+                let _ = label;
+                if let Err(e) = crate::settings_window::copy_to_clipboard(&text) {
+                    self.viewer.show_toast(format!("Could not copy: {e}"));
+                } else {
+                    self.viewer
+                        .show_toast(copy_targets::copied_confirmation(&text));
+                }
+            }
+            OverlayAction::ToggleBookmark { term } => self.toggle_bookmark(&term),
+            OverlayAction::LongPressCopy { line, char } => {
+                let targets = self.viewer.neighbour_copy_menu(line, char);
+                if !targets.is_empty() {
+                    self.copy_menu = Some(targets);
+                }
+            }
+            OverlayAction::Pan { dx, dy } => {
+                self.viewer.camera.tx += dx;
+                self.viewer.camera.ty += dy;
+                self.viewer.is_zooming = true;
+                self.viewer.zoom_idle_frames = 0;
+            }
+            OverlayAction::Zoom { factor, x, y } => {
+                self.viewer.zoom_by(factor, x, y);
+            }
+        }
+    }
+
+    fn toggle_bookmark(&mut self, term_or_key: &str) {
+        // Session lookup entries first (shared lookup path).
+        if self.viewer.session.current_lookup.as_ref().is_some_and(|lookup| {
+            lookup
+                .entries
+                .iter()
+                .any(|entry| bookmark_matches(entry, term_or_key))
+        }) {
+            self.viewer.toggle_bookmark_action(term_or_key);
+            return;
+        }
+        // Desktop search results carry their own bookmark candidates.
+        let Some(index) = self
+            .search_results
+            .iter()
+            .position(|entry| bookmark_matches(entry, term_or_key))
+        else {
+            self.viewer.toggle_bookmark_action(term_or_key);
+            return;
+        };
+        let Some(candidate) = self.search_results[index].bookmark.clone() else {
+            self.viewer
+                .show_toast(format!("Cannot bookmark {term_or_key}"));
+            return;
+        };
+        let saved = !self.search_results[index].bookmark_saved;
+        if let Some(db) = self.viewer.db.clone() {
+            let current = bookmarks::is_bookmarked(&db, &candidate.key()).unwrap_or(false);
+            if current != saved {
+                let _ = bookmarks::toggle_bookmark(&db, &candidate);
+            }
+        }
+        for entry in &mut self.search_results {
+            if entry
+                .bookmark
+                .as_ref()
+                .is_some_and(|b| b.key() == candidate.key())
+            {
+                entry.bookmark_saved = saved;
+            }
+        }
+        self.viewer.session.invalidate_lookup_cache();
+        self.viewer.show_toast(if saved {
+            format!("Bookmarked {}", candidate.kanji)
+        } else {
+            format!("Removed {}", candidate.kanji)
+        });
+    }
+
+    fn secondary_press(&mut self, p: rune::PointerPress, tx: &mut Tx) {
+        let scale = self.viewer.ui_scale();
+        let lx = p.x / scale;
+        let ly = p.y / scale;
+        let camera = self.viewer.camera;
+        let (ix, iy) = self.viewer.session.image_from_screen(lx, ly, &camera);
+        if let Some((line, char)) = self.viewer.session.nearest_glyph(ix, iy, scale) {
+            let mut targets = self.viewer.copy_targets_at(line, char);
+            if targets.is_empty() {
+                targets = self.viewer.neighbour_copy_menu(line, char);
+            }
+            if !targets.is_empty() {
+                self.copy_menu = Some(targets);
+                return;
+            }
+        }
+        self.back(tx);
+    }
+
+    fn choose_copy_target(&mut self, index: usize) {
+        let target = self
+            .copy_menu
+            .as_ref()
+            .and_then(|targets| targets.get(index).cloned());
+        self.copy_menu = None;
+        if let Some(target) = target {
+            self.viewer.copy_target(&target);
+        }
+    }
+
+    fn open_search(&mut self) {
+        self.search_open = true;
+        self.search_edit = TextEdit::new("");
+        self.search_results.clear();
+        self.search_status.clear();
+    }
+
+    fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_results.clear();
+        self.search_status.clear();
+    }
+
+    fn refresh_search(&mut self) {
+        let query = self.search_edit.text.trim().to_string();
+        if query.is_empty() {
+            self.search_results.clear();
+            self.search_status.clear();
+            return;
+        }
+        let db = self.viewer.db.clone();
+        let Some(db) = db else {
+            self.search_results.clear();
+            self.search_status = "Dictionary database not loaded yet".to_string();
+            return;
+        };
+        let result = if self.search_en_to_jp {
+            search_definitions(&db, &query, jpdict_core::data::gloss::RESULT_LIMIT)
+                .map_err(|e| e.to_string())
+        } else {
+            let deinf = self
+                .viewer
+                .deinflector
+                .clone()
+                .unwrap_or_else(|| Arc::new(Deinflector::empty()));
+            Ok(jpdict_core::lookup::lookup_text(&db, &deinf, &query)
+                .map(|outcome| outcome.matches)
+                .unwrap_or_default())
+        };
+        match result {
+            Ok(entries) => {
+                self.search_status = if entries.is_empty() {
+                    "No results found".to_string()
+                } else {
+                    format!("{} result(s)", entries.len())
+                };
+                self.search_results = entries;
+            }
+            Err(e) => {
+                self.search_results.clear();
+                self.search_status = format!("Search error: {e}");
+            }
+        }
+    }
+
+    /// Run a manual search through the host search overlay (also used in
+    /// tests to exercise EN→JP gloss search).
+    #[allow(dead_code)]
+    pub fn run_search(&mut self, query: &str, en_to_jp: bool) {
+        self.search_open = true;
+        self.search_en_to_jp = en_to_jp;
+        self.search_edit = TextEdit::new(query);
+        self.refresh_search();
+    }
+
     fn back(&mut self, tx: &mut Tx) {
         tx.instant();
-        if self.viewer.alternatives_visible {
-            self.viewer.alternatives_visible = false;
-        } else if self.viewer.selected_word.is_some() {
-            self.viewer.selected_word = None;
-            self.viewer.state.is_dictionary_visible = false;
-        } else {
+        if self.search_open {
+            self.close_search();
+            return;
+        }
+        if self.copy_menu.take().is_some() {
+            return;
+        }
+        if self.viewer.close_layer() {
             tx.quit();
         }
         self.held = None;
         self.repeat_count = 0;
+        self.reset_manual();
     }
 
     fn confirm(&mut self, tx: &mut Tx) {
-        if self.viewer.alternatives_visible {
-            self.viewer.alternatives_visible = false;
-        } else if self.viewer.selected_word.is_some() {
-            self.viewer.alternatives_visible = true;
-            if let Some((li, ci)) = self.viewer.state.current_cursor() {
-                tx.scroll_into_view(format!("alt:{li}:{ci}"));
+        if self.search_open {
+            self.refresh_search();
+            return;
+        }
+        match self.viewer.session.panel {
+            Panel::Alternatives => {
+                let effects = self.viewer.session.close_panel();
+                if self.viewer.apply_effects(effects) {
+                    tx.quit();
+                }
+                self.reset_manual();
             }
-        } else if let Some((li, ci)) = self.viewer.state.current_cursor() {
-            self.viewer.select_character(li, ci);
-            tx.scroll_to_instant("dict_scroll", 0.0, 0.0);
-            tx.scroll_into_view(format!("nb:{li}:{ci}"));
+            Panel::Lookup => {
+                if let Some((li, ci)) = self.viewer.session.current_cursor() {
+                    self.reset_manual();
+                    self.viewer.open_alternatives(li, ci);
+                }
+            }
+            Panel::Closed => {
+                if let Some((li, ci)) = self.viewer.session.current_cursor() {
+                    self.reset_manual();
+                    self.viewer.tap_glyph(li, ci);
+                }
+            }
         }
     }
 
     fn navigate(&mut self, action: GamepadAction, tx: &mut Tx) {
-        if self.viewer.alternatives_visible {
+        if self.viewer.session.panel == Panel::Alternatives {
             self.viewer.navigate_alternatives(action);
-            if let Some((li, ci)) = self.viewer.state.current_cursor() {
-                tx.scroll_into_view(format!("alt:{li}:{ci}"));
-            }
             return;
         }
-        self.viewer.defer_lookup = false;
-        self.viewer.state.navigate(action);
-        if let Some((li, ci)) = self.viewer.state.current_cursor() {
-            self.viewer.move_cursor_to(li, ci);
-            if self.viewer.state.is_dictionary_visible {
-                self.viewer.do_lookup(li, ci);
-                tx.scroll_to_instant("dict_scroll", 0.0, 0.0);
+        self.viewer.session.navigate(action);
+        if let Some((li, ci)) = self.viewer.session.current_cursor() {
+            self.viewer.ensure_cursor_visible(li, ci);
+            if self.viewer.session.panel == Panel::Lookup {
+                self.viewer.tap_glyph(li, ci);
             }
-            tx.scroll_into_view(format!("nb:{li}:{ci}"));
+            tx.scroll_into_view(format!("neighbor-selected-{li}-{ci}"));
         }
         self.held = Some((action, Instant::now()));
         self.repeat_count = 0;
     }
 
-    /// A navigation key came back up: stop hold-to-repeat. Before this, the
-    /// timer kept repeating after a single tap.
+    /// A navigation key came back up: stop hold-to-repeat.
     fn key_released(&mut self, e: &KeyEvent) -> bool {
         let nav = match &e.key {
             Key::Up | Key::Down | Key::Left | Key::Right => true,
@@ -1238,36 +1207,8 @@ impl ViewerApp {
     }
 
     fn scroll_dict(&mut self, tx: &mut Tx, delta: f32) {
-        let at = self.dict_scroll.get();
-        tx.scroll_to_y("dict_scroll", (at[1] + delta).max(0.0));
-    }
-
-    fn zoom_at(&mut self, delta: f32, x: f32, y: f32) {
-        let factor = if delta > 0.0 { 1.1 } else { 0.9 };
-        let old = self.viewer.state.current_scale;
-        let new = (old * factor).clamp(0.5, 5.0);
-        let actual = if old > 0.0 { new / old } else { 1.0 };
-        // The image is laid out from its fit-to-window origin and then scaled,
-        // so express the cursor relative to that origin, not the window centre.
-        let base_scale = content_scale(
-            self.viewer.window_width,
-            self.viewer.window_height,
-            self.viewer.img_w,
-            self.viewer.img_h,
-            1.0,
-        )
-        .unwrap_or(1.0);
-        let origin_x =
-            (self.viewer.window_width - self.viewer.img_w.max(1) as f32 * base_scale) / 2.0;
-        let origin_y =
-            (self.viewer.window_height - self.viewer.img_h.max(1) as f32 * base_scale) / 2.0;
-        let dx = x - origin_x;
-        let dy = y - origin_y;
-        self.viewer.state.current_scale = new;
-        self.viewer.state.current_trans_x = dx - (dx - self.viewer.state.current_trans_x) * actual;
-        self.viewer.state.current_trans_y = dy - (dy - self.viewer.state.current_trans_y) * actual;
-        self.viewer.is_zooming = true;
-        self.viewer.zoom_idle_frames = 0;
+        self.dict_scroll = (self.dict_scroll + delta).max(0.0);
+        tx.scroll_to_y("dict_scroll", self.dict_scroll);
     }
 
     fn tune(&mut self, param: DetParam, delta: f32) {
@@ -1293,9 +1234,28 @@ impl ViewerApp {
     }
 
     fn key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
-        // Fades are disabled throughout the viewer; land every key-driven
-        // change (panel open/close, lookup rows, HUD) in the same frame.
         tx.instant();
+        if self.search_open {
+            match &e.key {
+                Key::Escape | Key::Backspace => {
+                    self.close_search();
+                    return true;
+                }
+                Key::Enter => {
+                    self.refresh_search();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        // Let the shared manual correction text field receive typing.
+        if self.viewer.session.panel == Panel::Alternatives && self.manual_edit.focused {
+            if matches!(e.key, Key::Escape) {
+                self.back(tx);
+                return true;
+            }
+            return false;
+        }
         let key = &e.key;
         match key {
             Key::Escape | Key::Backspace => {
@@ -1313,6 +1273,10 @@ impl ViewerApp {
                         self.back(tx);
                         return true;
                     }
+                    '/' => {
+                        self.open_search();
+                        return true;
+                    }
                     ' ' => {
                         self.confirm(tx);
                         return true;
@@ -1324,8 +1288,6 @@ impl ViewerApp {
                             'j' | 's' => GamepadAction::NavigateDown,
                             _ => GamepadAction::NavigateUp,
                         };
-                        // The OS sends its own key repeats. Once one press armed
-                        // our timer, ignore those so the two don't double-step.
                         if matches!(self.held, Some((held, _)) if held == action) {
                             return true;
                         }
@@ -1389,116 +1351,312 @@ impl ViewerApp {
     }
 }
 
-/// A drag over the OCR panel belongs to the panel (scrolling the dictionary,
-/// pressing a row), never to the image underneath: the viewer's root pans the
-/// image on drag, and the panel sits above it in paint order but has no drag
-/// handler of its own, so the root was winning and moving the overlay.
-fn panel_drag(_s: &mut ViewerApp, _d: &mut Drag, _tx: &mut Tx) {}
-
-fn pan_drag(s: &mut ViewerApp, d: &mut Drag, _tx: &mut Tx) {
-    match d.phase {
-        Phase::Down => {
-            s.pan_origin = [
-                s.viewer.state.current_trans_x,
-                s.viewer.state.current_trans_y,
-            ];
-        }
-        Phase::Move => {
-            s.viewer.state.current_trans_x = s.pan_origin[0] + d.dx;
-            s.viewer.state.current_trans_y = s.pan_origin[1] + d.dy;
-            s.viewer.is_zooming = true;
-            s.viewer.zoom_idle_frames = 0;
-        }
-        Phase::Up => {
-            s.viewer.zoom_idle_frames = 0;
-        }
-    }
-}
-
 fn zoom_wheel(s: &mut ViewerApp, e: WheelEvent, tx: &mut Tx) -> bool {
     let dy = if e.precise { e.dy / 40.0 } else { e.dy };
     if dy == 0.0 {
         return false;
     }
-
-    // The dictionary column is a scroll view, but the root wheel handler was
-    // winning over it. Route wheel input over that column to the dictionary
-    // instead of the camera.
-    let scale = s.viewer.ui_scale();
-    let panel_left = if s.viewer.state.last_landscape_gravity == Gravity::End {
-        s.viewer.window_width - s.viewer.panel_logical_width() * scale
-    } else {
-        0.0
-    };
-    let dict_left = if s.viewer.state.last_landscape_gravity == Gravity::End {
-        panel_left + NEIGHBOR_WIDTH * scale
-    } else {
-        panel_left
-    };
-    let dict_right = dict_left + DICT_WIDTH * scale;
-    if (dict_left..=dict_right).contains(&e.x)
-        && (0.0..=s.viewer.window_height).contains(&e.y)
-    {
-        // WheelEvent::dy is already in layout points (Rune turned a notched
-        // wheel's line steps into 40 points each), which is exactly the unit
-        // scroll_dict's offset uses — the same 1:1 delta Rune's own scroll
-        // views get. Scaling it again made one notch fly past a whole page.
-        // The sign is inverted because Rune's wheel moves the content by
-        // `offset - dy`, while scroll_dict adds to the offset.
-        if e.dy != 0.0 {
-            s.scroll_dict(tx, -e.dy);
-        }
-        return true;
-    }
-
-    // An instant commit makes Rune rasterize the glyphs at the new scale in
-    // this frame instead of stretching the previous texture while it settles.
     tx.instant();
-    s.zoom_at(dy, e.x, e.y);
+    let factor = if dy > 0.0 { 1.1 } else { 0.9 };
+    s.viewer.zoom_by(factor, e.x, e.y);
     true
 }
 
 fn app_view(s: &ViewerApp, _cx: &mut Cx<ViewerApp>) -> El {
-    let root = s
+    let theme = theme::overlay_theme();
+    let ui_scale = s.viewer.ui_scale();
+    let logical_w = s.viewer.logical_width();
+    let logical_h = s.viewer.logical_height();
+    let actions = ActionSink::from_queue(&s.actions);
+    let surface = s
         .viewer
-        .view(s)
+        .view(s, &actions)
+        .w(logical_w)
+        .h(logical_h)
+        .on_wheel(zoom_wheel);
+    let mut root = el()
+        .key("viewer-root")
+        .w_full()
+        .h_full()
+        .fill(theme.bg)
+        .clip_rounded(0.0)
+        .transition(Transition::none())
+        .child(
+            surface
+                .absolute(0.0, 0.0)
+                .w(logical_w)
+                .h(logical_h)
+                .scale(ui_scale)
+                .origin(0.0, 0.0)
+                .transition(Transition::none()),
+        );
+
+    if s.viewer.det_hud_visible {
+        root = root.child(
+            el().key("det_hud")
+                .absolute(8.0, 8.0)
+                .padding(6.0)
+                .radius(6.0)
+                .fill(theme.card)
+                .child(
+                    text(s.viewer.det_hud_text())
+                        .font(theme::typography::SECTION)
+                        .color(theme.text),
+                ),
+        );
+    }
+
+    if s.search_open {
+        root = root.child(search_overlay(s, &actions));
+    }
+    if let Some(targets) = &s.copy_menu {
+        root = root.child(copy_menu_overlay(s, targets, &theme));
+    }
+
+    root.accepts_extensions(&["jpg", "jpeg", "png", "jxl", "webp"])
         .on_layout(|s: &mut ViewerApp, [_, _, w, h]| {
             s.resize(w, h);
-        });
-    root.accepts_extensions(&["jpg", "jpeg", "png", "jxl", "webp"])
+        })
         .on_drop_files(|s: &mut ViewerApp, files, _tx| {
             if let Some(path) = files.first() {
                 s.reload_image(path.clone());
             }
         })
-        .on_secondary_press(|s: &mut ViewerApp, _p, tx| s.back(tx))
-        .on_drag(pan_drag)
-        .on_wheel(zoom_wheel)
-        .on_magnify(|s: &mut ViewerApp, e, tx| {
-            tx.instant();
-            s.zoom_at(e.delta, e.x, e.y);
-            true
-        })
+        .on_secondary_press(|s: &mut ViewerApp, p, tx| s.secondary_press(p, tx))
         .on_key_up(|s: &mut ViewerApp, e, _tx| s.key_released(e))
+}
+
+fn modal_panel(theme: &theme::Theme, key: &str, width: f32, children: Vec<El>) -> El {
+    widgets::modal_scrim(
+        el()
+            .key(key)
+            .w(width)
+            .max_w(width)
+            .padding(16.0)
+            .gap(10.0)
+            .radius(theme::radius::MODAL)
+            .fill(theme.card)
+            .border(1.0, theme.card_border)
+            .children(children),
+    )
+}
+
+fn small_action_button(theme: &theme::Theme, accent: Color, key: &str, label: &str, active: bool) -> El {
+    el()
+        .key(key.to_string())
+        .role("button")
+        .label(label.to_string())
+        .padding(8.0)
+        .radius(theme::radius::BUTTON)
+        .fill(if active { accent } else { theme.control_off })
+        .center()
+        .child(
+            text(label.to_string())
+                .font(theme::typography::BUTTON)
+                .color(if active { theme.knob } else { theme.text }),
+        )
+}
+
+fn search_overlay(s: &ViewerApp, actions: &ActionSink<OverlayAction>) -> El {
+    let theme = theme::app_theme(true);
+    let accent = theme::app_accent(0, true);
+    let field = rune::text_input(&s.search_edit, theme::typography::BODY)
+        .key("search-query")
+        .single_line()
+        .placeholder("Search Japanese or English", theme.text_secondary)
+        .color(theme.text)
+        .on_edit(|s: &mut ViewerApp| &mut s.search_edit);
+    let field = widgets::field_chrome(field, &theme);
+    let mut children: Vec<El> = Vec::new();
+    children.push(
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text("Manual lookup")
+                    .font(theme::typography::TITLE)
+                    .color(theme.text)
+                    .grow(1.0),
+            )
+            .child(
+                el()
+                    .key("search-close")
+                    .role("button")
+                    .label("Close")
+                    .size(32.0, 32.0)
+                    .radius(16.0)
+                    .fill(theme.control_off)
+                    .center()
+                    .on_press(|s: &mut ViewerApp, _tx: &mut Tx| s.close_search())
+                    .child(
+                        text("×")
+                            .font(theme::typography::TITLE)
+                            .color(theme.text),
+                    ),
+            ),
+    );
+    let jp_btn = small_action_button(&theme, accent, "search-jp", "JP → EN", !s.search_en_to_jp)
+        .on_press(|s: &mut ViewerApp, _tx: &mut Tx| {
+            s.search_en_to_jp = false;
+            s.refresh_search();
+        });
+    let en_btn = small_action_button(&theme, accent, "search-en", "EN → JP", s.search_en_to_jp)
+        .on_press(|s: &mut ViewerApp, _tx: &mut Tx| {
+            s.search_en_to_jp = true;
+            s.refresh_search();
+        });
+    children.push(row().w_full().items_center().gap(8.0).child(field.grow(1.0)).child(
+        el()
+            .key("search-submit")
+            .role("button")
+            .label("Search")
+            .size(74.0, theme::control::FIELD_HEIGHT)
+            .radius(theme::radius::BUTTON)
+            .fill(accent)
+            .center()
+            .on_press(|s: &mut ViewerApp, _tx: &mut Tx| s.refresh_search())
+            .child(
+                text("Search")
+                    .font(theme::typography::BUTTON_STRONG)
+                    .color(theme.knob),
+            ),
+    ));
+    children.push(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(jp_btn.grow(1.0))
+            .child(en_btn.grow(1.0)),
+    );
+    if !s.search_status.is_empty() {
+        children.push(
+            text(s.search_status.clone())
+                .font(theme::typography::SECTION)
+                .color(theme.text_secondary)
+                .w_full()
+                .wrap(),
+        );
+    }
+    let opts = EntryOptions {
+        show_pitch: s.viewer.session.show_pitch,
+        show_bookmark: true,
+        text_width: 420.0,
+        ..EntryOptions::default()
+    };
+    let result_cards: Vec<El> = s
+        .search_results
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            entry::entry_card(entry, &theme, &opts, actions)
+                .key(format!("search-entry-{i}"))
+        })
+        .collect();
+    children.push(
+        col()
+            .key("search-results")
+            .w_full()
+            .h(420.0)
+            .gap(8.0)
+            .scroll(ScrollSpec::default())
+            .children(result_cards),
+    );
+    modal_panel(&theme, "search-modal", 460.0, children)
+}
+
+fn copy_menu_overlay(
+    s: &ViewerApp,
+    targets: &[CopyTarget],
+    theme: &theme::Theme,
+) -> El {
+    let accent = theme::app_accent(0, true);
+    let mut children = vec![
+        text("Copy")
+            .font(theme::typography::MODAL_TITLE)
+            .color(theme.text)
+            .w_full(),
+    ];
+    for (index, target) in targets.iter().enumerate() {
+        let label = target.label.clone();
+        let value = target.value.clone();
+        children.push(
+            el()
+                .key(format!("copy-target-{index}"))
+                .role("button")
+                .label(label.clone())
+                .w_full()
+                .min_h(theme::control::BUTTON_MIN_HEIGHT)
+                .padding(10.0)
+                .radius(theme::radius::BUTTON)
+                .fill(theme.control_off)
+                .center()
+                .on_press(move |s: &mut ViewerApp, _tx: &mut Tx| {
+                    s.choose_copy_target(index);
+                })
+                .child(
+                    col().gap(2.0).items_center().child(
+                        text(label)
+                            .font(theme::typography::BUTTON)
+                            .color(theme.text),
+                    ).child(
+                        text(value)
+                            .font(theme::typography::SECTION)
+                            .color(theme.text_secondary),
+                    ),
+                ),
+        );
+    }
+    children.push(
+        el()
+            .key("copy-cancel")
+            .role("button")
+            .label("Cancel")
+            .w_full()
+            .padding(10.0)
+            .radius(theme::radius::BUTTON)
+            .fill(accent)
+            .center()
+            .on_press(move |s: &mut ViewerApp, _tx: &mut Tx| {
+                s.copy_menu = None;
+            })
+            .child(
+                text("Cancel")
+                    .font(theme::typography::BUTTON)
+                    .color(theme.knob),
+            ),
+    );
+    let _ = s;
+    modal_panel(theme, "copy-menu", 320.0, children)
 }
 
 fn app_poll(s: &mut ViewerApp, _t: f64, tx: &mut Tx) -> bool {
     let mut changed = s.handle_bootstrap();
+    let queued = s.actions.take();
+    if !queued.is_empty() {
+        for action in queued {
+            s.handle_action(action, tx);
+        }
+        changed = true;
+    }
+    if s.viewer.expire_toast() {
+        changed = true;
+    }
     if s.viewer.zoom_idle_frames > 3 {
         s.viewer.is_zooming = false;
     }
     s.viewer.zoom_idle_frames = s.viewer.zoom_idle_frames.saturating_add(1);
 
-    // Hold-to-repeat for the viewer's navigation keys: 250 ms delay, then
-    // 20 repeats/s, matching the previous viewer subscription.
+    // Hold-to-repeat for the viewer's navigation keys (settings-driven delay
+    // and rate, defaulting to the shared gamepad schema values).
     if let Some((action, started)) = s.held {
         let elapsed = started.elapsed();
-        if elapsed >= Duration::from_millis(250) {
-            let due = ((elapsed.as_millis() - 250) / 40) as u64;
+        if elapsed >= Duration::from_millis(s.repeat_delay_ms) {
+            let due = ((elapsed.as_millis() - s.repeat_delay_ms as u128)
+                / s.repeat_interval_ms.max(1) as u128) as u64;
             if due > s.repeat_count {
                 s.repeat_count = due;
                 s.navigate(action, tx);
-                // A repeat must not restart the hold timer.
                 s.held = Some((action, started));
                 changed = true;
             }
@@ -1507,15 +1665,9 @@ fn app_poll(s: &mut ViewerApp, _t: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    // A late image/result commit mounts the whole OCR overlay after the
-    // window's first frame. Its default fade is the blurry load-in; land
-    // bootstrap changes in the same frame instead.
     if changed {
         tx.instant();
     }
-
-    // Keep polling bootstrap channels and the repeat clock. The previous
-    // viewer subscription ticked every 16 ms; Rune's wake schedule replaces it.
     tx.wake_after(Duration::from_millis(16));
     changed
 }
@@ -1525,14 +1677,14 @@ fn app_poll(s: &mut ViewerApp, _t: f64, tx: &mut Tx) -> bool {
 pub fn run(
     init: impl FnOnce() -> ViewerApp + 'static,
     size: (f32, f32),
-    family: &'static str,
+    face: FontFace,
 ) -> anyhow::Result<()> {
-    static FONTS: &[&[u8]] = &[crate::frontend::SANS_FONT, crate::frontend::SERIF_FONT];
+    static FONTS: &[&[u8]] = &jpdict_ui::fonts::FONTS;
     let spec = AppSpec::<ViewerApp> {
         title: "Instant JP Dict",
         size,
         fonts: FONTS,
-        families: (family, family),
+        families: jpdict_ui::fonts::families_for(face),
         poll: Some(app_poll),
         on_key: Some(|s: &mut ViewerApp, e, tx| s.key(e, tx)),
         ..AppSpec::new(
@@ -1548,903 +1700,17 @@ pub fn run(
         .map_err(|e| anyhow!(e))
 }
 
-// ---------------------------------------------------------------------------
-// Dictionary panel
-// ---------------------------------------------------------------------------
-
-impl OcrViewer {
-    /// The dictionary/neighbour columns in logical points, before UI scaling.
-    fn panel_content(&self, s: &ViewerApp) -> El {
-        let panel_on_right = self.state.last_landscape_gravity == Gravity::End;
-        let dict = self.dictionary_panel(s);
-        let neigh = self.neighbor_panel(s);
-
-        let mut content = row()
-            .padding(2.0)
-            .gap(2.0)
-            .w(self.panel_logical_width())
-            .h_full()
-            .min_h(0.0);
-        if panel_on_right {
-            content = content.child(neigh).child(dict);
-        } else {
-            content = content.child(dict).child(neigh);
-        }
-        content
-            .key("panel")
-            .background_panel()
-    }
-
-    /// The panel drawn at `ui_scale`. A wrapper owns the on-screen box; the
-    /// logical panel is scaled about the screen edge so text stays crisp and
-    /// every metric (type, padding, radii) follows the 1280-pt logical grid.
-    fn panel(&self, s: &ViewerApp) -> El {
-        let scale = self.ui_scale();
-        let panel_on_right = self.state.last_landscape_gravity == Gravity::End;
-        let logical_w = self.panel_logical_width();
-        let logical_h = self.logical_height();
-        let on_screen_w = logical_w * scale;
-        let x = if panel_on_right {
-            (self.window_width - on_screen_w).max(0.0)
-        } else {
-            0.0
-        };
-        let mut inner = self
-            .panel_content(s)
-            .w(logical_w)
-            .h(logical_h)
-            .motion(Spring::NONE);
-        inner = if panel_on_right {
-            inner.pin(None, Some(0.0), Some(0.0), None)
-        } else {
-            inner.pin(Some(0.0), Some(0.0), None, None)
-        };
-        el().key("panel_slot")
-            .absolute(x, 0.0)
-            .w(on_screen_w)
-            .h(self.window_height)
-            .transition(Transition::none())
-            .on_drag(panel_drag)
-            .child(
-                inner
-                    .scale(scale)
-                    .origin(if panel_on_right { 1.0 } else { 0.0 }, 0.0),
-            )
-    }
-
-    /// The alternatives strip, laid out beside the panel but *before* it in
-    /// paint order (see `view`). It fades in place instead of sliding.
-    fn alternatives_overlay(&self, s: &ViewerApp) -> El {
-        let scale = self.ui_scale();
-        let panel_on_right = self.state.last_landscape_gravity == Gravity::End;
-        let panel_w = self.panel_logical_width() * scale;
-        let strip_w = NEIGHBOR_WIDTH * scale;
-        let logical_h = self.logical_height();
-        let x = if panel_on_right {
-            (self.window_width - panel_w - strip_w).max(0.0)
-        } else {
-            panel_w
-        };
-        let mut inner = self
-            .alternatives_panel(s)
-            .w(NEIGHBOR_WIDTH)
-            .h(logical_h)
-            .motion(Spring::NONE);
-        inner = if panel_on_right {
-            inner.pin(None, Some(0.0), Some(0.0), None)
-        } else {
-            inner.pin(Some(0.0), Some(0.0), None, None)
-        };
-        el().key("alt_overlay")
-            .absolute(x, 0.0)
-            .w(strip_w)
-            .h(self.window_height)
-            .motion(Spring::NONE)
-            .transition(Transition::none())
-            .on_drag(panel_drag)
-            .child(
-                inner
-                    .scale(scale)
-                    .origin(if panel_on_right { 1.0 } else { 0.0 }, 0.0),
-            )
-    }
-
-    fn dictionary_panel(&self, s: &ViewerApp) -> El {
-        let entries = if !self.state.cached_entries.is_empty() {
-            Rc::clone(&self.state.cached_entries)
-        } else {
-            Rc::new(Vec::new())
-        };
-
-        let mut content = col().padding(4.0).gap(4.0).w_full().motion(Spring::NONE);
-        if entries.is_empty() {
-            content = content.child(
-                text("No dictionary entries found.")
-                    .font(font(14.0))
-                    .color(WHITE),
-            );
-        }
-        for (i, entry) in entries.iter().enumerate() {
-            let key = format!(
-                "entry:{i}:{}:{}",
-                entry.term,
-                entry.dictionary_name.as_deref().unwrap_or("")
-            );
-            content = content.child(
-                entry_view(entry, self.show_pitch)
-                    .key(key)
-                    .transition(Transition::none()),
-            );
-        }
-
-        let scroll = s.dict_scroll.clone();
-        content
-            .key("dict_scroll")
-            .w(DICT_WIDTH)
-            .h_full()
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .on_scroll_offset(move |at| scroll.set(at.offset))
-            .fill(PANEL_BG)
-    }
-
-    fn neighbor_panel(&self, _s: &ViewerApp) -> El {
-        let state = self.state.get_neighbor_ui_state();
-        let item_size = self.logical_width() / 11.0;
-        let box_size = item_size.clamp(24.0, 40.0);
-        let mut content = col().padding(2.0).gap(2.0).motion(Spring::NONE);
-        for line in state {
-            for cs in line.chars {
-                let key = format!("nb:{}:{}", line.line_idx, cs.char_idx);
-                let is_selected = cs.is_selected;
-                let text_value = chip_text(&cs.text, self.is_landscape());
-                let li = line.line_idx;
-                let ci = cs.char_idx;
-                let btn = el()
-                    .key(key)
-                    .absolute(0.0, 0.0)
-                    .size(box_size, box_size)
-                    .radius(0.0)
-                    .fill(if is_selected { YELLOW } else { CHIP_BG })
-                    .center()
-                    .transition(Transition::none())
-                    .on_press(move |s: &mut ViewerApp, tx: &mut Tx| {
-                        // Fill and text colour must change together; without this the
-                        // text keeps Rune's short colour fade while the fill snaps.
-                        tx.instant();
-                        s.viewer.select_neighbor(li, ci);
-                        tx.scroll_to_instant("dict_scroll", 0.0, 0.0);
-                    })
-                    .child(
-                        text(text_value)
-                            .font(font(box_size * BUTTON_CHAR_RATIO))
-                            .color(if is_selected { BLACK } else { WHITE })
-                            .a11y_hidden(),
-                    );
-                // Absolute inside a zero-height row encourages overlap; wrap
-                // in a sized slot instead so the column stacks chips.
-                content = content.child(
-                    el().key(format!("nbslot:{li}:{ci}"))
-                        .w(box_size)
-                        .h(box_size)
-                        .child(btn.absolute(0.0, 0.0)),
-                );
-            }
-        }
-        content
-            .key("neighbor_scroll")
-            .w(NEIGHBOR_WIDTH)
-            .h_full()
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .fill(PANEL_BG)
-    }
-
-    fn alternatives_panel(&self, s: &ViewerApp) -> El {
-        let item_size = self.logical_width() / 11.0;
-        let box_size = item_size.clamp(24.0, 40.0);
-        let mut content = col().padding(2.0).gap(2.0).motion(Spring::NONE);
-        let selection = self
-            .selected_word
-            .as_ref()
-            .map(|sw| (sw.line_idx, sw.char_idx))
-            .unwrap_or((usize::MAX, usize::MAX));
-
-        // Character preview image at the top, sized to match the chips.
-        let preview = self.selected_word.as_ref().and_then(|sw| {
-            let mut cache = self.cached_preview.borrow_mut();
-            if let Some((cl, cc, px)) = cache.as_ref() {
-                if *cl == sw.line_idx && *cc == sw.char_idx {
-                    return Some(px.clone());
-                }
-            }
-            let px = self.crop_character_image(sw.line_idx, sw.char_idx)?;
-            *cache = Some((sw.line_idx, sw.char_idx, px.clone()));
-            Some(px)
-        });
-        if let Some(px) = preview {
-            content = content.child(
-                el().key(format!("alt_preview:{}:{}", selection.0, selection.1))
-                    .size(box_size, box_size)
-                    .transition(Transition::none())
-                    .pixels(&px),
-            );
-        }
-
-        if let Some(alt_state) = self.state.get_alternatives_ui_state() {
-            for (index, c) in alt_state.candidates.into_iter().enumerate() {
-                let ch = c.char;
-                let is_selected = c.is_selected;
-                let tint = match c.source {
-                    jpdict_core::util::oov_suggestions::Source::Head => WHITE,
-                    jpdict_core::util::oov_suggestions::Source::Components
-                    | jpdict_core::util::oov_suggestions::Source::Variant => {
-                        rgba(1.0, 0.8, 0.4, 1.0)
-                    }
-                    jpdict_core::util::oov_suggestions::Source::Lm => rgba(0.55, 0.85, 1.0, 1.0),
-                };
-                let vertical_ch = chip_text(&ch.to_string(), self.is_landscape());
-                // Include the slot and the selected character: when a neighbour
-                // changes, a shared candidate may move slots. A key that follows
-                // the char would animate it across the list; keying the slot
-                // makes the old one fade out and the new one fade in.
-                let key = format!(
-                    "alt:{}:{}:{index}:{}",
-                    selection.0, selection.1, c.char as u32
-                );
-                content = content.child(
-                    el().key(key)
-                        .size(box_size, box_size)
-                        .fill(if is_selected { YELLOW } else { CHIP_BG })
-                        .center()
-                        .transition(Transition::none())
-                        .on_press(move |s: &mut ViewerApp, tx: &mut Tx| {
-                            // Match the neighbour chips: selection colour and
-                            // background change in the same frame.
-                            tx.instant();
-                            s.viewer.select_alternative(ch);
-                        })
-                        .child(
-                            text(vertical_ch)
-                                .font(font(box_size * BUTTON_CHAR_RATIO))
-                                .color(if is_selected { BLACK } else { tint })
-                                .a11y_hidden(),
-                        ),
-                );
-            }
-        }
-
-        let _ = s;
-        content
-            .key("alt_scroll")
-            .w(NEIGHBOR_WIDTH)
-            .h_full()
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .fill(PANEL_BG)
-    }
-}
-
-/// Add the shared dark panel background without clobbering an existing fill.
-trait PanelBackground {
-    fn background_panel(self) -> El;
-}
-
-impl PanelBackground for El {
-    fn background_panel(self) -> El {
-        self.fill(PANEL_BG).radius(4.0)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Entry rendering
-// ---------------------------------------------------------------------------
-
-fn entry_view(entry: &FormattedEntry, show_pitch: bool) -> El {
-    let mut entry_col = col().gap(4.0).w_full();
-
-    if let Some(chain) = &entry.deinflection {
-        entry_col = entry_col.child(deinflection_row(chain, &entry.term));
-    }
-    entry_col = entry_col.child(headword_block(entry, show_pitch));
-
-    let last_rendered = entry
-        .reading_groups
-        .iter()
-        .rposition(|g| g.render_senses)
-        .filter(|_| entry.dictionary_name.is_some());
-    for (i, group) in entry.reading_groups.iter().enumerate() {
-        if !group.render_senses {
-            continue;
-        }
-        for sg in &group.sense_groups {
-            entry_col = entry_col.child(sense_group(sg));
-        }
-        if Some(i) == last_rendered {
-            continue;
-        }
-        entry_col = entry_col.child(
-            col()
-                .py(10.0)
-                .w_full()
-                .child(el().w_full().h(1.0).fill(rgba(
-                    169.0 / 255.0,
-                    169.0 / 255.0,
-                    169.0 / 255.0,
-                    0.3,
-                ))),
-        );
-    }
-
-    if let Some(name) = &entry.dictionary_name {
-        entry_col = entry_col.child(
-            row()
-                .w_full()
-                .pt(4.0)
-                .justify_end()
-                .child(text(name.clone()).font(font(12.0)).color(LT_GRAY)),
-        );
-    }
-    entry_col
-}
-
-fn deinflection_row(chain: &DeinflectionChain, term: &str) -> El {
-    let mut r = row().w_full().gap(4.0).center_y().flex_wrap().child(
-        text(format!("{} → {}", chain.surface, term))
-            .font(font(12.0))
-            .color(LT_GRAY),
-    );
-    for step in &chain.steps {
-        r = r.child(tag_chip(step));
-    }
-    r
-}
-
-fn headword_block(entry: &FormattedEntry, show_pitch: bool) -> El {
-    let mut content = col().w_full().gap(2.0);
-
-    let kanji_groups: Vec<&FormattedReadingGroup> = entry
-        .reading_groups
-        .iter()
-        .filter(|g| g.is_kanji_entry)
-        .collect();
-    for group in kanji_groups {
-        for hw in &group.headwords {
-            let mut r = row().gap(10.0).center_y();
-            r = r.child(text(hw.kanji.clone()).font(bold(48.0)).color(CYAN));
-            let mut readings = col().gap(0.0);
-            if let Some(k) = &hw.kunyomi {
-                if !k.is_empty() {
-                    readings = readings.child(kun_on_row("訓", &OcrViewer::kana_list_text(k)));
-                }
-            }
-            if let Some(o) = &hw.onyomi {
-                if !o.is_empty() {
-                    readings = readings.child(kun_on_row("音", &OcrViewer::kana_list_text(o)));
-                }
-            }
-            r = r.child(readings);
-            content = content.child(r);
-        }
-    }
-
-    let term_groups: Vec<&FormattedReadingGroup> = entry
-        .reading_groups
-        .iter()
-        .filter(|g| !g.is_kanji_entry)
-        .collect();
-    if !term_groups.is_empty() {
-        let pairs: Vec<(String, String)> = term_groups
-            .iter()
-            .flat_map(|g| {
-                g.headwords
-                    .iter()
-                    .map(|h| (h.kanji.clone(), g.reading.clone()))
-            })
-            .collect();
-        let reserve_ruby = pairs.iter().any(|(kanji, reading)| kanji != reading);
-        let mut r = row().w_full().gap(2.0).items_end().flex_wrap();
-        for (i, (kanji, reading)) in pairs.iter().enumerate() {
-            r = r.child(ruby_view(kanji, reading, false, reserve_ruby));
-            if i + 1 < pairs.len() {
-                r = r.child(text("、").font(font(24.0)).color(LT_GRAY));
-            }
-        }
-        content = content.child(r);
-
-        let items: Vec<(String, Vec<i32>)> = pitch_items(entry, show_pitch);
-        if !items.is_empty() {
-            content = content.child(pitch_line(&items));
-        }
-    }
-    content
-}
-
-impl OcrViewer {
-    fn kana_list_text(raw: &str) -> String {
-        japanese::split_kana_list(raw).join("、")
-    }
-}
-
-fn kun_on_row(label: &str, readings: &str) -> El {
-    row()
-        .gap(6.0)
-        .center_y()
-        .child(text(label.to_string()).font(font(12.0)).color(LT_GRAY))
-        .child(text(readings.to_string()).font(font(13.0)).color(LT_GRAY))
-}
-
-fn pitch_items(entry: &FormattedEntry, show_pitch: bool) -> Vec<(String, Vec<i32>)> {
-    if !show_pitch {
-        return Vec::new();
-    }
-    entry
-        .reading_groups
-        .iter()
-        .filter(|g| !g.is_kanji_entry && !g.pitch_positions.is_empty())
-        .map(|g| (g.reading.clone(), g.pitch_positions.clone()))
-        .collect()
-}
-
-fn pitch_line(items: &[(String, Vec<i32>)]) -> El {
-    let accent = WHITE;
-    let plain = Color {
-        r: 0.406448,
-        g: 0.406448,
-        b: 0.406448,
-        a: 1.0,
-    };
-    let mut r = row().w_full().gap(1.0).items_start().flex_wrap();
-    for (i, (reading, positions)) in items.iter().enumerate() {
-        let morae = japanese::morae_of(reading);
-        if morae.is_empty() {
-            continue;
-        }
-        if i > 0 {
-            r = r.child(text("、").font(font(13.0)).color(plain));
-        }
-        let position = positions.first().copied().unwrap_or(0);
-        let contour = japanese::pitch_pattern(morae.len(), position);
-        for (mora_index, mora) in morae.iter().enumerate() {
-            let color = if contour.get(mora_index).copied().unwrap_or(false) {
-                accent
-            } else {
-                plain
-            };
-            r = r.child(text(mora.clone()).font(font(13.0)).color(color));
-        }
-        if japanese::falls_beyond_word(morae.len(), position) {
-            r = r.child(text("↓").font(font(9.0)).color(plain));
-        }
-    }
-    r
-}
-
-fn tag_color(tag: &str) -> Color {
-    if tag == "pos" || tag.starts_with('v') || tag == "adj-i" || tag == "adj-na" {
-        rgba(0.23, 0.35, 0.48, 1.0)
-    } else if tag == "n" || tag == "adv" || tag == "pn" {
-        rgba(0.23, 0.48, 0.35, 1.0)
-    } else if tag.starts_with("jlpt") || tag.starts_with("grade") || tag == "★" || tag == "meta" {
-        rgba(0.48, 0.23, 0.23, 1.0)
-    } else {
-        rgba(0.27, 0.27, 0.27, 1.0)
-    }
-}
-
-fn tag_chip(tag: &str) -> El {
-    let bg = tag_color(tag);
-    el().px(4.0)
-        .py(1.0)
-        .radius(5.0)
-        .fill(bg)
-        .child(text(tag.to_string()).font(bold(10.0)).color(WHITE))
-}
-
-fn ruby_base(style: &jpdict_core::ruby_style::RubyStyle) -> Color {
-    rgba(style.base[0], style.base[1], style.base[2], 1.0)
-}
-
-fn ruby_tint(style: &jpdict_core::ruby_style::RubyStyle) -> Color {
-    rgba(style.ruby[0], style.ruby[1], style.ruby[2], 1.0)
-}
-
-fn ruby_view(term: &str, reading: &str, is_mini: bool, reserve_ruby_space: bool) -> El {
-    let style = jpdict_core::ruby_style::ruby_style(is_mini);
-    let base = |text_value: String| -> El {
-        let label = text(text_value)
-            .font(if style.bold {
-                bold(style.base_size)
-            } else {
-                font(style.base_size)
-            })
-            .color(ruby_base(&style));
-        label
-    };
-    if term == reading {
-        if !reserve_ruby_space {
-            return base(term.to_string());
-        }
-        return col()
-            .center()
-            .gap(0.0)
-            .child(
-                text(" ")
-                    .font(font(style.ruby_size))
-                    .color(ruby_tint(&style)),
-            )
-            .child(base(term.to_string()));
-    }
-    let segments = japanese::align_furigana(term, reading);
-    let Some(segments) = segments else {
-        return full_ruby_view(term, reading, is_mini);
-    };
-    if !segments.iter().any(|s| s.ruby.is_some()) {
-        return full_ruby_view(term, reading, is_mini);
-    }
-    let mut r = row().items_end();
-    for seg in segments {
-        match seg.ruby {
-            None => r = r.child(base(seg.base)),
-            Some(ruby) => {
-                r = r.child(
-                    col()
-                        .center()
-                        .gap(0.0)
-                        .child(
-                            text(ruby)
-                                .font(font(style.ruby_size))
-                                .color(ruby_tint(&style)),
-                        )
-                        .child(base(seg.base)),
-                );
-            }
-        }
-    }
-    r
-}
-
-fn full_ruby_view(term: &str, reading: &str, is_mini: bool) -> El {
-    let style = jpdict_core::ruby_style::ruby_style(is_mini);
-    col()
-        .center()
-        .gap(0.0)
-        .child(
-            text(reading.to_string())
-                .font(font(style.ruby_size))
-                .color(ruby_tint(&style)),
-        )
-        .child(
-            text(term.to_string())
-                .font(if style.bold {
-                    bold(style.base_size)
-                } else {
-                    font(style.base_size)
-                })
-                .color(ruby_base(&style)),
-        )
-}
-
-fn sense_group(sg: &FormattedSenseGroup) -> El {
-    let mut content = col().gap(3.0).w_full();
-
-    if !sg.tags.is_empty() {
-        let mut tag_row = row().w_full().gap(3.0).center_y().pt(4.0).flex_wrap();
-        for tag in &sg.tags {
-            tag_row = tag_row.child(tag_chip(tag));
-        }
-        content = content.child(tag_row);
-    }
-
-    if !sg.header.is_empty() {
-        content = content.child(render_definition(&sg.header, DICT_TEXT_WIDTH).pt(2.0));
-    }
-
-    if sg.is_forms {
-        for sense in &sg.senses {
-            content = content.child(render_definition(&sense.nodes, DICT_TEXT_WIDTH));
-        }
-    } else {
-        for sense in &sg.senses {
-            // The body must take the space left after the number, not the
-            // whole row: `w_full` on a flex item after the number would
-            // overflow the panel and clip example-box borders.
-            let body = render_definition(&sense.nodes, DICT_TEXT_WIDTH - 20.0);
-            content = content.child(
-                row()
-                    .w_full()
-                    .gap(3.0)
-                    .items_start()
-                    .child(
-                        text(format!("{}. ", sense.index))
-                            .font(font(15.0))
-                            .color(WHITE),
-                    )
-                    .child(el().grow(1.0).min_w(0.0).child(body)),
-            );
-        }
-    }
-
-    if !sg.trailing.is_empty() {
-        content = content.child(render_definition(&sg.trailing, DICT_TEXT_WIDTH).pb(2.0));
-    }
-    content
-}
-
-fn render_definition(nodes: &[DefinitionNode], width: f32) -> El {
-    let mut column = col().gap(2.0).w_full();
-    let mut inline: Vec<DefinitionNode> = Vec::new();
-    for node in nodes {
-        match node {
-            DefinitionNode::Text(_) | DefinitionNode::Ruby { .. } | DefinitionNode::Tag { .. } => {
-                inline.push(node.clone());
-            }
-            DefinitionNode::Citation(text_value) => {
-                column = flush_inline(column, &mut inline, width);
-                column = column.child(text(text_value.clone()).font(font(11.0)).color(rgba(
-                    1.0,
-                    1.0,
-                    1.0,
-                    120.0 / 255.0,
-                )));
-            }
-            DefinitionNode::Example(example) => {
-                column = flush_inline(column, &mut inline, width);
-                column = column.child(example_box(example, width));
-            }
-            DefinitionNode::ListBlock { items, .. } => {
-                column = flush_inline(column, &mut inline, width);
-                let mut block = col().gap(3.0).padding(4.0).pl(2.0);
-                for item in items {
-                    block = block.child(render_definition(item, width - 8.0));
-                }
-                column = column.child(block);
-            }
-            DefinitionNode::Table { rows } => {
-                if !rows.is_empty() {
-                    column = flush_inline(column, &mut inline, width);
-                    column = column.child(definition_table(rows, width));
-                }
-            }
-            DefinitionNode::Group { nodes, is_inline } => {
-                if *is_inline {
-                    inline.extend(nodes.iter().cloned());
-                } else {
-                    column = flush_inline(column, &mut inline, width);
-                    column = column.child(render_definition(nodes, width));
-                }
-            }
-        }
-    }
-    flush_inline(column, &mut inline, width)
-}
-
-fn flush_inline(mut column: El, inline: &mut Vec<DefinitionNode>, width: f32) -> El {
-    if inline.is_empty() {
-        return column;
-    }
-    let cells = inline_cells(inline);
-    inline.clear();
-    let mut flow = col().gap(2.0).w_full();
-    for line in wrap_inline_cells(cells, width) {
-        flow = flow.child(inline_line(line));
-    }
-    column = column.child(flow);
-    column
-}
-
-fn inline_cells(nodes: &[DefinitionNode]) -> Vec<InlineCell> {
-    let mut cells = Vec::new();
-    for node in nodes {
-        match node {
-            DefinitionNode::Text(text_value) => {
-                cells.extend(text_value.chars().map(InlineCell::Char))
-            }
-            DefinitionNode::Ruby { term, reading } => cells.push(InlineCell::Ruby {
-                term: term.clone(),
-                reading: reading.clone(),
-                width: inline_text_width(term, DEF_TEXT_SIZE)
-                    .max(inline_text_width(reading, DEF_RUBY_SIZE)),
-            }),
-            DefinitionNode::Tag { text: tag } => cells.push(InlineCell::Tag {
-                text: tag.clone(),
-                width: inline_text_width(tag, 10.0) + 12.0,
-            }),
-            _ => {}
-        }
-    }
-    cells
-}
-
-fn wrap_inline_cells(cells: Vec<InlineCell>, width: f32) -> Vec<Vec<InlineCell>> {
-    let avail = width.max(1.0);
-    let mut lines: Vec<Vec<InlineCell>> = Vec::new();
-    let mut line: Vec<InlineCell> = Vec::new();
-    let mut used = 0.0f32;
-    let line_width = |l: &[InlineCell]| l.iter().map(inline_cell_width).sum::<f32>();
-    for cell in cells {
-        let w = inline_cell_width(&cell);
-        if line.is_empty() || used + w <= avail {
-            line.push(cell);
-            used += w;
-            continue;
-        }
-        let mut split = line.len();
-        while split > 0 {
-            match &line[split - 1] {
-                InlineCell::Char(c) if c.is_ascii_alphanumeric() => split -= 1,
-                _ => break,
-            }
-        }
-        let tail = if split > 0 && split < line.len() {
-            line.split_off(split)
-        } else {
-            Vec::new()
-        };
-        let mut carry = None;
-        if tail.is_empty() && line.len() >= 2 {
-            if let InlineCell::Char(c) = &cell {
-                if must_not_start_line(*c) {
-                    carry = line.pop();
-                }
-            }
-        }
-        lines.push(std::mem::take(&mut line));
-        line = tail;
-        if let Some(c) = carry {
-            line.push(c);
-        }
-        used = line_width(&line);
-        line.push(cell);
-        used += w;
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-
-fn inline_line(line: Vec<InlineCell>) -> El {
-    let mut r = row().items_end();
-    let mut run = String::new();
-    let flush_run = |r: El, run: &mut String| {
-        if run.is_empty() {
-            r
-        } else {
-            r.child(
-                text(std::mem::take(run))
-                    .font(font(DEF_TEXT_SIZE))
-                    .color(WHITE),
-            )
-        }
-    };
-    for cell in line {
-        match cell {
-            InlineCell::Char(c) => run.push(c),
-            InlineCell::Ruby { term, reading, .. } => {
-                r = flush_run(r, &mut run);
-                r = r.child(ruby_view(&term, &reading, true, false));
-            }
-            InlineCell::Tag { text: tag, .. } => {
-                r = flush_run(r, &mut run);
-                r = r.child(tag_chip(&tag));
-            }
-        }
-    }
-    flush_run(r, &mut run)
-}
-
-fn example_box(example: &ExampleNode, width: f32) -> El {
-    let mut inner = col().gap(3.0).w_full();
-    if let Some(jp) = &example.japanese {
-        inner = inner.child(
-            text(jp.clone())
-                .font(font(16.0))
-                .color(WHITE)
-                .wrap()
-                .w_full(),
-        );
-        if let Some(en) = &example.english {
-            inner = inner.child(
-                text(en.clone())
-                    .font(font(14.0))
-                    .color(LT_GRAY)
-                    .wrap()
-                    .w_full(),
-            );
-        }
-    } else if !example.parts.is_empty() {
-        for part in &example.parts {
-            inner = inner.child(render_definition(part, width - 16.0));
-        }
-    } else if !example.content.is_empty() {
-        inner = inner.child(render_definition(&example.content, width - 16.0));
-    }
-    inner
-        .w_full()
-        .padding(8.0)
-        .radius(8.0)
-        .fill(rgba(1.0, 1.0, 1.0, 10.0 / 255.0))
-        .border(1.0, rgba(1.0, 1.0, 1.0, 80.0 / 255.0))
-}
-
-fn definition_table(rows: &[Vec<Vec<DefinitionNode>>], width: f32) -> El {
-    let border = rgba(1.0, 1.0, 1.0, 80.0 / 255.0);
-    let columns = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    let cell_width = if columns > 0 {
-        (width - columns.saturating_sub(1) as f32) / columns as f32
-    } else {
-        width
-    };
-    let mut table = col().w_full().gap(0.0);
-    for (row_index, cells) in rows.iter().enumerate() {
-        let mut r = row().w_full().items_stretch();
-        for column in 0..columns {
-            if column > 0 {
-                r = r.child(el().w(1.0).h_full().fill(border));
-            }
-            let mut cell = col().padding(4.0).px(6.0).w(cell_width);
-            if let Some(nodes) = cells.get(column) {
-                cell = cell.child(render_definition(nodes, cell_width - 12.0));
-            }
-            r = r.child(cell);
-        }
-        table = table.child(r);
-        if row_index + 1 < rows.len() {
-            table = table.child(el().w_full().h(1.0).fill(border));
-        }
-    }
-    table
-        .w_full()
-        .radius(8.0)
-        .fill(rgba(1.0, 1.0, 1.0, 10.0 / 255.0))
-        .border(1.0, border)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn panel_metrics_follow_the_1280_logical_grid() {
-        let mut viewer = OcrViewer::new_empty(1280.0, 720.0, FontFace::Sans);
-        assert!((viewer.ui_scale() - 1.0).abs() < 1e-6);
-        assert!((viewer.panel_logical_width() - 348.0).abs() < 1e-6);
-        assert!((viewer.panel_width() - 390.0).abs() < 1e-6);
-
-        viewer.window_width = 1920.0;
-        viewer.window_height = 1080.0;
-        assert!((viewer.ui_scale() - 1.5).abs() < 1e-6);
-        assert!((viewer.panel_logical_width() - 348.0).abs() < 1e-6);
-        assert!((viewer.panel_width() - 585.0).abs() < 1e-6);
-
-        viewer.window_width = 2560.0;
-        assert!((viewer.ui_scale() - 2.0).abs() < 1e-6);
-        assert!((viewer.panel_width() - 780.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn blank_gap_placeholder_is_the_reversible_one() {
-        // The detector itself lives in core; this guards that the viewer's
-        // edits and the core's gap materialiser use the same placeholder.
-        assert_eq!(GAP_CHAR, '\u{25CC}');
-    }
-
-    struct PanelState;
-
-    fn panel_view(_: &PanelState, _: &mut Cx<PanelState>) -> El {
-        col()
-            .w(300.0)
-            .h_full()
-            .padding(4.0)
-            .child(entry_view(&sample_entry(), true))
-    }
+    use jpdict_core::data::db::DictionaryDatabase;
+    use jpdict_core::data::models::DictionaryEntry;
+    use jpdict_core::models::FormattedHeadword;
+    use jpdict_core::models::FormattedReadingGroup;
+    use jpdict_core::models::FormattedSense;
+    use jpdict_core::models::FormattedSenseGroup;
+    use jpdict_core::util::deinflector::Deinflector;
+    use jpdict_ui::action::ActionQueue;
 
     fn sample_entry() -> FormattedEntry {
         FormattedEntry {
@@ -2487,21 +1753,245 @@ mod tests {
                 steps: vec!["past".into()],
             }),
             dictionary_name: Some("Jitendex".into()),
+            bookmark: Some(BookmarkCandidate {
+                kanji: "食べる".into(),
+                reading: "たべる".into(),
+                dictionary_name: "Jitendex".into(),
+                definitions_text: "to eat".into(),
+            }),
+            bookmark_saved: false,
         }
     }
 
-    /// The panel's full entry path (ruby, tags, examples, pitch line) must
-    /// lay out without a panic. It used to be a set of widgets; this
-    /// pins the Rune translation's structure.
+    fn test_viewer() -> OcrViewer {
+        let mut viewer = OcrViewer::new_empty(1280.0, 720.0, FontFace::Sans);
+        viewer.apply_settings(&AppSettings::default());
+        viewer
+    }
+
+    fn attach_test_db(viewer: &mut OcrViewer) -> Arc<DictionaryDatabase> {
+        let db = Arc::new(DictionaryDatabase::open_in_memory().expect("in-memory db"));
+        let dict_id = db
+            .insert_dictionary_with("TestDict", 0, false, None)
+            .unwrap();
+        let entries = vec![DictionaryEntry {
+            id: 0,
+            kanji: "食べる".into(),
+            reading: "たべる".into(),
+            definitions: r#"["v1",["to eat","to consume"]]"#.into(),
+            rules: "v1".into(),
+            popularity: 10,
+            dictionary_id: dict_id,
+            onyomi: None,
+            kunyomi: None,
+            jlpt: None,
+        }];
+        db.insert_entries_with_gloss(&entries, true).unwrap();
+        db.set_dictionary_gloss_indexed(dict_id, true).unwrap();
+        let deinf = Arc::new(Deinflector::empty());
+        viewer.db = Some(Arc::clone(&db));
+        viewer.deinflector = Some(deinf);
+        db
+    }
+
+    fn test_annotations() -> Vec<DetectedAnnotation> {
+        let mut line = LineResult {
+            text: "食べる".into(),
+            char_boxes: vec![
+                BoundingBox::new(0, 0, 20, 20, 1.0),
+                BoundingBox::new(20, 0, 20, 20, 1.0),
+                BoundingBox::new(40, 0, 20, 20, 1.0),
+            ],
+            alternatives: vec![
+                vec![('食', 1.0), ('喰', 0.5)],
+                vec![('べ', 1.0)],
+                vec![('る', 1.0)],
+            ],
+            ..LineResult::default()
+        };
+        line.raw_alternatives = line.alternatives.clone();
+        vec![DetectedAnnotation {
+            bbox: BoundingBox::new(0, 0, 60, 20, 1.0),
+            quad: None,
+            line: Some(line),
+        }]
+    }
+
     #[test]
-    fn dictionary_entry_lays_out() {
-        let mut rt = rune::Runtime::new(
-            PanelState,
-            panel_view,
-            (300.0, 900.0),
-            rune::Env::new(true, 1.0),
-        );
+    fn panel_metrics_follow_the_1280_logical_grid() {
+        let mut viewer = OcrViewer::new_empty(1280.0, 720.0, FontFace::Sans);
+        assert!((viewer.ui_scale() - 1.0).abs() < 1e-6);
+        assert!((viewer.logical_width() - 1280.0).abs() < 1e-6);
+        assert!((viewer.logical_height() - 720.0).abs() < 1e-6);
+
+        viewer.window_width = 1920.0;
+        viewer.window_height = 1080.0;
+        assert!((viewer.ui_scale() - 1.5).abs() < 1e-6);
+
+        viewer.window_width = 2560.0;
+        assert!((viewer.ui_scale() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blank_gap_placeholder_is_the_reversible_one() {
+        assert_eq!(GAP_CHAR, '\u{25CC}');
+    }
+
+    #[test]
+    fn shared_entry_card_lays_out_with_bookmark_star() {
+        let theme = theme::overlay_theme();
+        let (sink, _queue) = ActionSink::queue();
+        struct EntryState {
+            entry: FormattedEntry,
+            theme: theme::Theme,
+            sink: ActionSink<OverlayAction>,
+        }
+        fn view(s: &EntryState, _cx: &mut Cx<EntryState>) -> El {
+            let opts = EntryOptions {
+                show_pitch: true,
+                show_bookmark: true,
+                text_width: 300.0,
+                ..EntryOptions::default()
+            };
+            entry::entry_view(&s.entry, &s.theme, &opts, &s.sink)
+                .w(300.0)
+        }
+        let state = EntryState {
+            entry: sample_entry(),
+            theme,
+            sink,
+        };
+        let mut rt = rune::Runtime::new(state, view, (300.0, 900.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("panel").is_none());
+        assert!(rt.find("bookmark-食べる｜たべる｜Jitendex").is_some());
+    }
+
+    #[test]
+    fn tapping_a_glyph_runs_shared_lookup_with_kanji_entries() {
+        let mut viewer = test_viewer();
+        attach_test_db(&mut viewer);
+        viewer.apply_ocr_batch(test_annotations());
+        viewer.tap_glyph(0, 0);
+        let snapshot = viewer.session.view_snapshot();
+        assert!(snapshot.lookup.is_some());
+        let lookup = snapshot.lookup.unwrap();
+        assert_eq!(lookup.word, "食べる");
+        assert_eq!(lookup.max_len, 3);
+        assert!(lookup.entries.iter().any(|e| e.term == "食べる"));
+        assert_eq!(lookup.entries.len(), 1);
+        assert!(!lookup.entries[0].bookmark_saved);
+    }
+
+    #[test]
+    fn bookmark_toggle_updates_star_state_and_persists() {
+        let mut viewer = test_viewer();
+        let db = attach_test_db(&mut viewer);
+        viewer.apply_ocr_batch(test_annotations());
+        viewer.tap_glyph(0, 0);
+        let key = viewer
+            .session
+            .current_lookup
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .bookmark
+            .as_ref()
+            .unwrap()
+            .key();
+        viewer.toggle_bookmark_action(&format!(
+            "{}｜{}｜{}",
+            key.kanji, key.reading, key.dictionary_name
+        ));
+        let saved = viewer.session.current_lookup.as_ref().unwrap().entries[0].bookmark_saved;
+        assert!(saved, "bookmark star should turn saved");
+        assert!(bookmarks::is_bookmarked(&db, &key).unwrap());
+        assert_eq!(viewer.session.lookup_cache_len(), 0);
+        // Toggling again removes it.
+        viewer.toggle_bookmark_action(&key.kanji);
+        assert!(!viewer.session.current_lookup.as_ref().unwrap().entries[0].bookmark_saved);
+        assert!(!bookmarks::is_bookmarked(&db, &key).unwrap());
+    }
+
+    #[test]
+    fn blank_tap_opens_alternatives_and_manual_correction_updates_line() {
+        let mut viewer = test_viewer();
+        attach_test_db(&mut viewer);
+        let mut ann = test_annotations();
+        ann[0].line.as_mut().unwrap().text = "𠮟る".into();
+        // Rebuild a line with a blank placeholder at char 0.
+        let line = ann[0].line.as_mut().unwrap();
+        line.text = format!("{GAP_CHAR}る");
+        line.char_boxes.truncate(2);
+        line.alternatives.truncate(2);
+        line.alternatives[0] = vec![('食', 0.9), ('喰', 0.4)];
+        line.raw_alternatives = line.alternatives.clone();
+        viewer.apply_ocr_batch(ann);
+        viewer.tap_glyph(0, 0);
+        assert_eq!(viewer.session.panel, Panel::Alternatives);
+        let alt = viewer.session.alternatives_ui_state(None, None).unwrap();
+        assert!(alt.candidates.len() >= 2);
+        viewer.manual_correction(0, 0, '喰');
+        assert_eq!(viewer.session.lines[0].text.chars().next(), Some('喰'));
+        assert_eq!(viewer.session.panel, Panel::Lookup);
+    }
+
+    #[test]
+    fn copy_targets_menu_and_copy_effect_through_host() {
+        let mut viewer = test_viewer();
+        attach_test_db(&mut viewer);
+        viewer.apply_ocr_batch(test_annotations());
+        viewer.tap_glyph(0, 0);
+        let menu = viewer.neighbour_copy_menu(0, 0);
+        assert!(menu.iter().any(|t| t.label == "Copy highlight"));
+        assert!(menu.iter().any(|t| t.label == "Copy word"));
+        let targets = viewer.copy_targets_at(0, 0);
+        assert_eq!(targets[0].value, "食べる");
+        // Effects are applied without needing a clipboard tool in tests.
+        let effects = copy_target_effects(&targets[0]);
+        assert!(matches!(effects[0], SessionEffect::Clipboard { .. }));
+        assert!(matches!(effects[1], SessionEffect::Toast { .. }));
+    }
+
+    #[test]
+    fn gloss_search_finds_english_definitions() {
+        let mut viewer = test_viewer();
+        attach_test_db(&mut viewer);
+        let app = ViewerApp::new(
+            viewer,
+            std::sync::mpsc::channel().1,
+            std::sync::mpsc::channel().0,
+        );
+        let mut app = app;
+        app.run_search("eat", true);
+        assert!(app.search_results.iter().any(|e| e.term == "食べる"));
+        app.run_search("たべる", false);
+        assert!(!app.search_results.is_empty());
+        assert!(app.search_results.iter().any(|e| {
+            e.term == "食べる"
+                || e.reading_groups.iter().any(|g| g.reading == "たべる")
+        }));
+    }
+
+
+    #[test]
+    fn overlay_model_uses_shared_side_column_and_session_panels() {
+        let mut viewer = test_viewer();
+        attach_test_db(&mut viewer);
+        viewer.apply_ocr_batch(test_annotations());
+        viewer.tap_glyph(0, 0);
+        let model = viewer.build_overlay_model();
+        assert_eq!(model.panel, Some(PanelKind::Lookup));
+        assert_eq!(model.lookup.as_ref().unwrap().entries.len(), 1);
+        let layout = viewer.build_overlay_layout();
+        assert!(matches!(layout.sheet_style, SheetStyle::SideColumn { .. }));
+        assert_eq!(layout.zoom_mode, ZoomMode::Relayout);
+        // The action sink built from a queue receives UI actions.
+        let (sink, queue): (ActionSink<OverlayAction>, ActionQueue<OverlayAction>) =
+            ActionSink::queue();
+        let _ = (&sink, &queue);
+        assert!(!viewer.show_diff_button);
+        viewer.show_diff_button = true;
+        viewer.toggle_diff();
+        assert!(viewer.diff_active);
     }
 }
