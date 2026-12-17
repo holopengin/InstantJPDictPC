@@ -1,10 +1,13 @@
 // Shared data model types for the accessibility daemon
 
+use serde::{Deserialize, Serialize};
+
 // ---------------------------------------------------------------------------
 // Geometry
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BoundingBox {
     pub x: i32,
     pub y: i32,
@@ -18,10 +21,31 @@ impl BoundingBox {
         BoundingBox { x, y, w, h, confidence }
     }
 
+    /// Build from left/top/right/bottom edges (the mobile `JpDictRect` shape).
+    pub fn from_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        BoundingBox {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+            confidence: 0.0,
+        }
+    }
+
     pub fn left(&self) -> i32 { self.x }
     pub fn top(&self) -> i32 { self.y }
     pub fn right(&self) -> i32 { self.x + self.w }
     pub fn bottom(&self) -> i32 { self.y + self.h }
+    pub fn width(&self) -> i32 { self.w }
+    pub fn height(&self) -> i32 { self.h }
+    pub fn center_x(&self) -> i32 { self.x + self.w / 2 }
+    pub fn center_y(&self) -> i32 { self.y + self.h / 2 }
+    pub fn is_empty(&self) -> bool { self.w <= 0 || self.h <= 0 }
+
+    /// Edges as `(left, top, right, bottom)`.
+    pub fn ltrb(&self) -> (i32, i32, i32, i32) {
+        (self.left(), self.top(), self.right(), self.bottom())
+    }
 }
 
 /// Mobile `RotatedGeometry.VERTICAL_MIN_ASPECT` (#28/#53): a frame whose
@@ -48,7 +72,8 @@ pub const AXIS_ALIGNED_QUANT_TOL_PX: f32 = 1.5;
 /// (the reading axis for a horizontal line, the cross axis for a vertical
 /// one) and `h` its y axis. `angle` is the x axis angle from +x in radians,
 /// y-down (positive = clockwise visually).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RotatedBox {
     pub cx: f32,
     pub cy: f32,
@@ -56,6 +81,19 @@ pub struct RotatedBox {
     pub h: f32,
     pub angle: f32,
     pub confidence: f32,
+}
+
+impl Default for RotatedBox {
+    fn default() -> Self {
+        RotatedBox {
+            cx: 0.0,
+            cy: 0.0,
+            w: 0.0,
+            h: 0.0,
+            angle: 0.0,
+            confidence: 0.0,
+        }
+    }
 }
 
 impl RotatedBox {
@@ -89,6 +127,27 @@ impl RotatedBox {
             self.cx - self.w / 2.0 * xa.0 - self.h / 2.0 * ya.0,
             self.cy - self.w / 2.0 * xa.1 - self.h / 2.0 * ya.1,
         )
+    }
+
+    /// Clockwise glyph rotation in degrees (0 when axis-aligned).
+    pub fn tilt_deg(&self) -> f32 {
+        self.angle.to_degrees()
+    }
+
+    /// Four corners in source pixels: local `(0,0),(w,0),(w,h),(0,h)` mapped
+    /// through the frame (same order as mobile `JpDictQuad.c0..c3`).
+    pub fn corners(&self) -> [(f32, f32); 4] {
+        let (ox, oy) = self.origin();
+        let (xa, ya) = (self.x_axis(), self.y_axis());
+        [
+            (ox, oy),
+            (ox + self.w * xa.0, oy + self.w * xa.1),
+            (
+                ox + self.w * xa.0 + self.h * ya.0,
+                oy + self.w * xa.1 + self.h * ya.1,
+            ),
+            (ox + self.h * ya.0, oy + self.h * ya.1),
+        ]
     }
 
     /// Axis-aligned bounding box (x, y, w, h) in image coordinates.
@@ -384,7 +443,8 @@ pub struct DetectionResult {
 /// panel offers the line's own per-timestep evidence for what went there.
 pub const GAP_CHAR: char = '\u{25CC}';
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LineResult {
     pub text: String,
     pub char_boxes: Vec<BoundingBox>,
@@ -421,9 +481,97 @@ pub struct LineResult {
     pub crop_y: i32,
     /// Number of CTC timesteps in the crop (mobile `LineResult.seqLenTotal`).
     pub seq_len_total: i32,
+
+    // ── shared overlay geometry (mobile `LineResult` + desktop quad) ─────────
+    /// Upright-crop frame when the line was detected rotated (`Some` only on
+    /// the opt-in rotated path; axis-aligned lines keep `None`).
+    pub quad: Option<RotatedBox>,
+    /// True when this line's characters came from the accessibility tree
+    /// rather than recognition (`#106`; overlay paints it orange).
+    pub from_screen_text: bool,
+    /// `#106` node-backed line size factor (`ScreenTextPlan::measured_scale`),
+    /// 1 for recognised lines. Kept separate from `char_scales`.
+    pub glyph_scale: f32,
+    /// `#106` per-character size factors of a tree line, largest normalised to
+    /// 1 (`None` on lines drawn at one size). Length matches `text` chars.
+    pub char_scales: Option<Vec<f32>>,
 }
 
-#[derive(Debug, Clone)]
+impl Default for LineResult {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            char_boxes: Vec::new(),
+            alternatives: Vec::new(),
+            raw_alternatives: Vec::new(),
+            sample_txt: None,
+            is_vertical: false,
+            chunk_boxes: Vec::new(),
+            char_cols: Vec::new(),
+            overrides: std::collections::BTreeMap::new(),
+            crop_w: 0,
+            crop_h: 0,
+            crop_x: 0,
+            crop_y: 0,
+            seq_len_total: 0,
+            quad: None,
+            from_screen_text: false,
+            glyph_scale: 1.0,
+            char_scales: None,
+        }
+    }
+}
+
+impl LineResult {
+    /// Clockwise glyph rotation in degrees, 0 when axis-aligned / no quad.
+    pub fn tilt_deg(&self) -> f32 {
+        self.quad.as_ref().map(|q| q.tilt_deg()).unwrap_or(0.0)
+    }
+
+    /// Mobile `LineResult.glyphSizePx()`: the source-pixel size the overlay
+    /// measures a line's glyphs against. Default path = tallest char box; a
+    /// rotated line uses the upright frame's cross axis (`cropW` vertical,
+    /// `cropH` horizontal; falls back to the frame's own extent when crop
+    /// geometry was not recorded).
+    pub fn glyph_size_px(&self) -> f32 {
+        match &self.quad {
+            None => self
+                .char_boxes
+                .iter()
+                .map(|b| b.h as f32)
+                .fold(0.0, f32::max),
+            Some(quad) => {
+                if self.is_vertical {
+                    if self.crop_w > 0 {
+                        self.crop_w as f32
+                    } else {
+                        quad.w.max(1.0)
+                    }
+                } else if self.crop_h > 0 {
+                    self.crop_h as f32
+                } else {
+                    quad.h.max(1.0)
+                }
+            }
+        }
+    }
+
+    /// Convenience: overwrite the character at char index `char_idx`, keeping
+    /// the text's other characters intact.
+    pub fn set_char_at(&mut self, char_idx: usize, new_char: char) -> Option<char> {
+        let mut chars: Vec<char> = self.text.chars().collect();
+        if char_idx >= chars.len() {
+            return None;
+        }
+        let old = chars[char_idx];
+        chars[char_idx] = new_char;
+        self.text = chars.into_iter().collect();
+        Some(old)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DetectedAnnotation {
     pub bbox: BoundingBox,
     /// Rotated quad geometry for angled lines — `Some` only when the text
@@ -433,30 +581,40 @@ pub struct DetectedAnnotation {
     pub line: Option<LineResult>,
 }
 
+impl Default for DetectedAnnotation {
+    fn default() -> Self {
+        Self {
+            bbox: BoundingBox::default(),
+            quad: None,
+            line: None,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Selection state
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelectedWord {
     pub line_idx: usize,
     pub char_idx: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NeighborChar {
     pub text: String,
     pub is_selected: bool,
     pub char_idx: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NeighborLine {
     pub chars: Vec<NeighborChar>,
     pub line_idx: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlternativeChar {
     pub char: char,
     pub is_selected: bool,
@@ -465,16 +623,20 @@ pub struct AlternativeChar {
     pub source: crate::util::oov_suggestions::Source,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlternativesUiState {
     pub candidates: Vec<AlternativeChar>,
+    /// The inline manual correction row is offered for every alternatives
+    /// panel in the shared overlay (mobile `showManualInput = true` always).
+    pub show_manual_input: bool,
 }
 
 // ---------------------------------------------------------------------------
 // UI enums
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Gravity {
     Start,
     End,
@@ -482,14 +644,16 @@ pub enum Gravity {
     Bottom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum RecognitionMode {
     Horizontal,
     Vertical,
     Both,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum GamepadAction {
     NavigateLeft,
     NavigateRight,
@@ -508,7 +672,7 @@ pub enum GamepadAction {
 /// A Jitendex/Yomitan example box: either a JMdict-shaped
 /// `{japanese, english}` pair, a set of `example-sentence-a/-b` parts
 /// (Japanese then English), or generic structured content.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExampleNode {
     pub japanese: Option<String>,
     pub english: Option<String>,
@@ -516,7 +680,7 @@ pub struct ExampleNode {
     pub parts: Vec<Vec<DefinitionNode>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DefinitionNode {
     Text(String),
     Ruby { term: String, reading: String },
@@ -531,13 +695,13 @@ pub enum DefinitionNode {
     Group { nodes: Vec<DefinitionNode>, is_inline: bool },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormattedSense {
     pub index: usize,
     pub nodes: Vec<DefinitionNode>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormattedSenseGroup {
     pub tags: Vec<String>,
     pub senses: Vec<FormattedSense>,
@@ -549,14 +713,14 @@ pub struct FormattedSenseGroup {
     pub trailing: Vec<DefinitionNode>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormattedHeadword {
     pub kanji: String,
     pub onyomi: Option<String>,
     pub kunyomi: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormattedReadingGroup {
     pub reading: String,
     pub headwords: Vec<FormattedHeadword>,
@@ -570,19 +734,58 @@ pub struct FormattedReadingGroup {
 }
 
 /// A deinflection (or redirect) hop shown above the senses: `食べた → 食べる`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeinflectionChain {
     pub surface: String,
     /// Rule-type tags for the hop (`past`, `redirect`, …).
     pub steps: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+/// Stable identity of a bookmarked headword (#67 / ADR 0001):
+/// `(kanji, reading, dictionary_name)`. Deliberately not DB row ids: the
+/// importer replaces dictionaries and reassigns their ids, while the
+/// dictionary name is the durable handle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BookmarkKey {
+    pub kanji: String,
+    pub reading: String,
+    pub dictionary_name: String,
+}
+
+/// Everything the bookmark toggle needs to save a headword without a second
+/// database read: the identity plus the snapshotted plain definition text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkCandidate {
+    pub kanji: String,
+    pub reading: String,
+    pub dictionary_name: String,
+    pub definitions_text: String,
+}
+
+impl BookmarkCandidate {
+    pub fn key(&self) -> BookmarkKey {
+        BookmarkKey {
+            kanji: self.kanji.clone(),
+            reading: self.reading.clone(),
+            dictionary_name: self.dictionary_name.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormattedEntry {
     pub term: String,
     pub reading_groups: Vec<FormattedReadingGroup>,
     pub deinflection: Option<DeinflectionChain>,
     pub dictionary_name: Option<String>,
+    /// The bookmark toggle's payload (absent when the dictionary has no
+    /// display name / the block has no headword).
+    #[serde(default)]
+    pub bookmark: Option<BookmarkCandidate>,
+    /// Whether `bookmark`'s natural key is currently in the bookmark table.
+    /// Pure formatting leaves this false; the DB-bound lookup stamps it.
+    #[serde(default)]
+    pub bookmark_saved: bool,
 }
 
 /// One matched term with its database rows and the chain that reached it.

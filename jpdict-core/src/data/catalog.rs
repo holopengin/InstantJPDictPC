@@ -336,6 +336,7 @@ mod tests {
             enabled: true,
             built_in: false,
             catalog_id: catalog_id.map(str::to_string),
+            gloss_indexed: false,
         };
         let jmdict = entries()
             .iter()

@@ -24,7 +24,8 @@ pub const MAX_VARIANT_CANDIDATES: usize = 15;
 
 /// Where a popup entry came from. The panel tints non-head entries by
 /// source so the provenance is visible at a glance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Source {
     Head,
     Components,

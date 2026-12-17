@@ -368,7 +368,10 @@ pub fn navigate(&mut self, action: GamepadAction) -> bool {
                 is_selected: false,
                 source: ranked_source,
             }));
-            return Some(AlternativesUiState { candidates });
+            return Some(AlternativesUiState {
+                candidates,
+                show_manual_input: true,
+            });
         }
 
         let alts = line.alternatives.get(char_idx)?;
@@ -401,6 +404,7 @@ pub fn navigate(&mut self, action: GamepadAction) -> bool {
                     source: s.source,
                 })
                 .collect(),
+            show_manual_input: true,
         })
     }
 
@@ -527,7 +531,7 @@ pub fn navigate(&mut self, action: GamepadAction) -> bool {
             });
         }
 
-        match crate::lookup::lookup_term(
+        match crate::lookup::lookup_term_with_kanji(
             &self.active_all_chars,
             global_idx,
             &following_text,
@@ -598,13 +602,7 @@ pub fn navigate(&mut self, action: GamepadAction) -> bool {
     /// only the tapped line, so a word that crosses a line boundary keeps its
     /// trailing kanji lookups (Android slices `activeAllChars`).
     pub fn matched_term_at(&self, global_idx: usize, term_len: usize) -> String {
-        self.active_all_chars
-            .iter()
-            .skip(global_idx)
-            .filter(|c| c.as_str() != "\u{3000}")
-            .take(term_len)
-            .cloned()
-            .collect()
+        crate::lookup::matched_term_at(&self.active_all_chars, global_idx, term_len)
     }
 
     /// #65: JMdict pointer entries (variant spellings) carry only `?query=`

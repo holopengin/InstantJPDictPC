@@ -1,5 +1,11 @@
 //! SQLite database connection and schema management.
-//! Mirrors `AppDatabase` from the Kotlin implementation.
+//!
+//! This is the single shared dictionary schema for the desktop app and the
+//! Android host. The database is a fresh schema (no in-place migrations): the
+//! schema version lives in `PRAGMA user_version`, and a database whose version
+//! differs is dropped and recreated. Reinstalling dictionaries is trivial, so
+//! keeping old Room/PC schemas around would buy nothing and would leave the
+//! two clients on different columns forever.
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -7,15 +13,134 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::data::models::{DictionaryEntry, DictionaryMeta, DictionaryTag};
+use crate::models::BookmarkKey;
 
 // Compatibility path for the bundled-dictionary module; the implementation
 // and its single source of truth live in `data::catalog`.
 pub(crate) use crate::data::catalog::name_matches_family;
 
+/// Current schema version stored in `PRAGMA user_version`. Bump whenever the
+/// fresh schema changes; opening an older/newer database recreates it.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// The full fresh schema. Kept in one SQL batch so table creation, indexes,
+/// the gloss FTS table/triggers and the bookmark unique index can never drift
+/// apart between platforms.
+const SCHEMA_SQL: &str = "
+CREATE TABLE dictionary_meta (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    built_in INTEGER NOT NULL DEFAULT 0,
+    catalog_id TEXT,
+    gloss_indexed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE dictionary (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kanji TEXT NOT NULL,
+    reading TEXT NOT NULL,
+    definitions TEXT NOT NULL DEFAULT '',
+    rules TEXT NOT NULL DEFAULT '',
+    popularity INTEGER NOT NULL DEFAULT 0,
+    dictionary_id INTEGER NOT NULL,
+    onyomi TEXT,
+    kunyomi TEXT,
+    jlpt TEXT,
+    FOREIGN KEY (dictionary_id) REFERENCES dictionary_meta(id)
+);
+
+CREATE INDEX idx_dictionary_kanji ON dictionary(kanji);
+CREATE INDEX idx_dictionary_reading ON dictionary(reading);
+CREATE INDEX idx_dictionary_dict_id ON dictionary(dictionary_id);
+
+CREATE TABLE dictionary_tag (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    order_val INTEGER NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT '',
+    popularity INTEGER NOT NULL DEFAULT 0,
+    dictionary_id INTEGER NOT NULL,
+    FOREIGN KEY (dictionary_id) REFERENCES dictionary_meta(id)
+);
+
+CREATE INDEX idx_tag_name ON dictionary_tag(name);
+CREATE INDEX idx_tag_dict_id ON dictionary_tag(dictionary_id);
+
+CREATE TABLE dictionary_gloss (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id INTEGER NOT NULL,
+    dictionary_id INTEGER NOT NULL,
+    text TEXT NOT NULL
+);
+
+CREATE INDEX idx_gloss_entry_id ON dictionary_gloss(entry_id);
+CREATE INDEX idx_gloss_dictionary_id ON dictionary_gloss(dictionary_id);
+
+CREATE VIRTUAL TABLE dictionary_gloss_fts USING fts5(
+    text,
+    content='dictionary_gloss',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER dictionary_gloss_ai AFTER INSERT ON dictionary_gloss BEGIN
+    INSERT INTO dictionary_gloss_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER dictionary_gloss_ad AFTER DELETE ON dictionary_gloss BEGIN
+    INSERT INTO dictionary_gloss_fts(dictionary_gloss_fts, rowid, text)
+    VALUES ('delete', old.id, old.text);
+END;
+CREATE TRIGGER dictionary_gloss_au AFTER UPDATE ON dictionary_gloss BEGIN
+    INSERT INTO dictionary_gloss_fts(dictionary_gloss_fts, rowid, text)
+    VALUES ('delete', old.id, old.text);
+    INSERT INTO dictionary_gloss_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TABLE bookmark (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kanji TEXT NOT NULL,
+    reading TEXT NOT NULL,
+    dictionary_name TEXT NOT NULL,
+    definitions_text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX idx_bookmark_key ON bookmark(kanji, reading, dictionary_name);
+";
+
 /// Thread-safe SQLite database handle.
-/// Equivalent to `AppDatabase` in Kotlin.
 pub struct DictionaryDatabase {
     conn: Arc<Mutex<Connection>>,
+}
+
+fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DictionaryEntry> {
+    Ok(DictionaryEntry {
+        id: row.get(0)?,
+        kanji: row.get(1)?,
+        reading: row.get(2)?,
+        definitions: row.get(3)?,
+        rules: row.get(4)?,
+        popularity: row.get(5)?,
+        dictionary_id: row.get(6)?,
+        onyomi: row.get(7)?,
+        kunyomi: row.get(8)?,
+        jlpt: row.get(9)?,
+    })
+}
+
+fn meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DictionaryMeta> {
+    Ok(DictionaryMeta {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        priority: row.get(2)?,
+        enabled: row.get::<_, i32>(3)? != 0,
+        built_in: row.get::<_, i32>(4)? != 0,
+        catalog_id: row.get(5)?,
+        gloss_indexed: row.get::<_, i32>(6)? != 0,
+    })
 }
 
 impl DictionaryDatabase {
@@ -29,99 +154,59 @@ impl DictionaryDatabase {
         Ok(db)
     }
 
+    /// Open a fresh in-memory database (tests / ephemeral consumers).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("Failed to open in-memory database")?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
 
     fn init_schema(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version == SCHEMA_VERSION {
+            return Ok(());
+        }
+
+        // No backwards compatibility: any other version (including a pre-versioned
+        // Room/PC database at 0) is dropped and recreated from scratch.
         conn.execute_batch(
             "
-            CREATE TABLE IF NOT EXISTS dictionary_meta (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                priority INTEGER NOT NULL DEFAULT 0,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                built_in INTEGER NOT NULL DEFAULT 0,
-                catalog_id TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS dictionary (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kanji TEXT NOT NULL,
-                reading TEXT NOT NULL,
-                definitions TEXT NOT NULL DEFAULT '',
-                rules TEXT NOT NULL DEFAULT '',
-                popularity INTEGER NOT NULL DEFAULT 0,
-                dictionary_id INTEGER NOT NULL,
-                onyomi TEXT,
-                kunyomi TEXT,
-                jlpt TEXT,
-                FOREIGN KEY (dictionary_id) REFERENCES dictionary_meta(id)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_dictionary_kanji ON dictionary(kanji);
-            CREATE INDEX IF NOT EXISTS idx_dictionary_reading ON dictionary(reading);
-            CREATE INDEX IF NOT EXISTS idx_dictionary_dict_id ON dictionary(dictionary_id);
-
-            CREATE TABLE IF NOT EXISTS dictionary_tag (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                category TEXT NOT NULL DEFAULT '',
-                order_val INTEGER NOT NULL DEFAULT 0,
-                notes TEXT NOT NULL DEFAULT '',
-                popularity INTEGER NOT NULL DEFAULT 0,
-                dictionary_id INTEGER NOT NULL,
-                FOREIGN KEY (dictionary_id) REFERENCES dictionary_meta(id)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_tag_name ON dictionary_tag(name);
-            CREATE INDEX IF NOT EXISTS idx_tag_dict_id ON dictionary_tag(dictionary_id);
+            DROP TRIGGER IF EXISTS dictionary_gloss_ai;
+            DROP TRIGGER IF EXISTS dictionary_gloss_ad;
+            DROP TRIGGER IF EXISTS dictionary_gloss_au;
+            DROP TABLE IF EXISTS dictionary_gloss_fts;
+            DROP TABLE IF EXISTS dictionary_gloss;
+            DROP TABLE IF EXISTS bookmark;
+            DROP TABLE IF EXISTS dictionary_tag;
+            DROP TABLE IF EXISTS dictionary;
+            DROP TABLE IF EXISTS dictionary_meta;
             ",
         )?;
-
-        // #71 follow-up (D1.8): databases created before the bundled
-        // dictionaries existed have no built_in/catalog_id. CREATE TABLE IF
-        // NOT EXISTS is a no-op on those, so the columns are added by hand —
-        // the same ALTER-shape as Android's MIGRATION_3_4 and the catalogId
-        // DDL, chosen over a destructive rebuild so a populated
-        // dictionary.sqlite keeps every imported row.
-        Self::ensure_column(
-            &conn,
-            "dictionary_meta",
-            "built_in",
-            "ALTER TABLE dictionary_meta ADD COLUMN built_in INTEGER NOT NULL DEFAULT 0",
-        )?;
-        Self::ensure_column(
-            &conn,
-            "dictionary_meta",
-            "catalog_id",
-            "ALTER TABLE dictionary_meta ADD COLUMN catalog_id TEXT",
-        )?;
-
-        // The app used to bundle Jitendex and KANJIDIC too. Those are ordinary
-        // catalog-downloaded rows now (deletable and re-installable), so only
-        // the pitch asset that still ships keeps its completion marker; any
-        // other legacy built-in flag is cleared. Idempotent, and a no-op on
-        // databases that never had the three-way bundle.
-        conn.execute(
-            "UPDATE dictionary_meta SET built_in = 0
-              WHERE built_in = 1 AND catalog_id IS NOT 'kanjium-pitch-accents'",
-            [],
-        )?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     }
 
-    /// Add `column` to `table` when an older database is missing it.
-    /// `CREATE TABLE IF NOT EXISTS` cannot alter an existing table, and
-    /// `PRAGMA table_info` is what tells the two cases apart.
-    fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
-        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(1)?;
-            if name == column {
-                return Ok(());
-            }
-        }
-        conn.execute_batch(ddl)?;
+    fn delete_dictionary_locked(conn: &mut Connection, dictionary_id: i64) -> Result<()> {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM dictionary_gloss WHERE dictionary_id = ?1",
+            [dictionary_id],
+        )?;
+        tx.execute(
+            "DELETE FROM dictionary WHERE dictionary_id = ?1",
+            [dictionary_id],
+        )?;
+        tx.execute(
+            "DELETE FROM dictionary_tag WHERE dictionary_id = ?1",
+            [dictionary_id],
+        )?;
+        tx.execute("DELETE FROM dictionary_meta WHERE id = ?1", [dictionary_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -129,8 +214,7 @@ impl DictionaryDatabase {
     // Dictionary meta CRUD
     // -------------------------------------------------------------------------
 
-    /// Test convenience wrapper for a plain dictionary row.
-    #[cfg(test)]
+    /// Insert a plain dictionary row at `priority` (test/helper convenience).
     pub fn insert_dictionary(&self, name: &str, priority: i32) -> Result<i64> {
         self.insert_dictionary_with(name, priority, false, None)
     }
@@ -157,63 +241,48 @@ impl DictionaryDatabase {
     pub fn get_all_dictionaries(&self) -> Result<Vec<DictionaryMeta>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, priority, enabled, built_in, catalog_id
-             FROM dictionary_meta ORDER BY priority ASC",
+            "SELECT id, name, priority, enabled, built_in, catalog_id, gloss_indexed
+             FROM dictionary_meta ORDER BY priority ASC, id ASC",
         )?;
         let dicts = stmt
-            .query_map([], |row| {
-                Ok(DictionaryMeta {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    priority: row.get(2)?,
-                    enabled: row.get::<_, i32>(3)? != 0,
-                    built_in: row.get::<_, i32>(4)? != 0,
-                    catalog_id: row.get(5)?,
-                })
-            })?
+            .query_map([], meta_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(dicts)
     }
 
-    pub fn delete_dictionary(&self, dictionary_id: i64) -> Result<()> {
+    /// Alias used by the shared binding vocabulary.
+    pub fn all_dictionaries(&self) -> Result<Vec<DictionaryMeta>> {
+        self.get_all_dictionaries()
+    }
+
+    pub fn find_dictionary_by_name(&self, name: &str) -> Result<Option<DictionaryMeta>> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM dictionary WHERE dictionary_id = ?1",
-            [&dictionary_id],
-        )?;
-        conn.execute(
-            "DELETE FROM dictionary_tag WHERE dictionary_id = ?1",
-            [&dictionary_id],
-        )?;
-        conn.execute(
-            "DELETE FROM dictionary_meta WHERE id = ?1",
-            [&dictionary_id],
-        )?;
-        Ok(())
+        Ok(conn
+            .query_row(
+                "SELECT id, name, priority, enabled, built_in, catalog_id, gloss_indexed
+                 FROM dictionary_meta WHERE name = ?1 LIMIT 1",
+                [name],
+                meta_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn delete_dictionary(&self, dictionary_id: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        Self::delete_dictionary_locked(&mut conn, dictionary_id)
     }
 
     /// Remove any existing dictionary with this declared title, so a re-import
     /// replaces it instead of stacking a duplicate.
-    /// Mirrors Android's `DictionaryImporter.replaceExisting`.
     pub fn delete_dictionary_by_name(&self, name: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let existing: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM dictionary_meta WHERE name = ?1",
-                [name],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(id) = existing {
-            conn.execute(
-                "DELETE FROM dictionary WHERE dictionary_id = ?1",
-                [&id],
-            )?;
-            conn.execute(
-                "DELETE FROM dictionary_tag WHERE dictionary_id = ?1",
-                [&id],
-            )?;
-            conn.execute("DELETE FROM dictionary_meta WHERE id = ?1", [&id])?;
+        let mut conn = self.conn.lock().unwrap();
+        let ids: Vec<i64> = {
+            let mut stmt = conn.prepare("SELECT id FROM dictionary_meta WHERE name = ?1")?;
+            let rows = stmt.query_map([name], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for id in ids {
+            Self::delete_dictionary_locked(&mut conn, id)?;
         }
         Ok(())
     }
@@ -222,7 +291,7 @@ impl DictionaryDatabase {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE dictionary_meta SET name = ?1 WHERE id = ?2",
-            [name, &dictionary_id.to_string()],
+            rusqlite::params![name, dictionary_id],
         )?;
         Ok(())
     }
@@ -231,7 +300,7 @@ impl DictionaryDatabase {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE dictionary_meta SET priority = ?1 WHERE id = ?2",
-            [&priority.to_string(), &dictionary_id.to_string()],
+            rusqlite::params![priority, dictionary_id],
         )?;
         Ok(())
     }
@@ -240,14 +309,14 @@ impl DictionaryDatabase {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE dictionary_meta SET enabled = ?1 WHERE id = ?2",
-            [&enabled as &dyn rusqlite::ToSql, &dictionary_id as &dyn rusqlite::ToSql],
+            rusqlite::params![enabled, dictionary_id],
         )?;
         Ok(())
     }
 
-    /// Flip the completion marker on a bundled import. Mirrors Android's
-    /// `updateBuiltIn`: it is set only once every bank is written, so a
-    /// half-finished install stays non-built-in and is retried next start.
+    /// Flip the completion marker on a bundled import. It is set only once
+    /// every bank is written, so a half-finished install stays non-built-in
+    /// and is retried next start.
     pub fn set_dictionary_built_in(&self, dictionary_id: i64, built_in: bool) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -257,21 +326,40 @@ impl DictionaryDatabase {
         Ok(())
     }
 
+    /// Record whether the English gloss index has been built for a dictionary.
+    pub fn set_dictionary_gloss_indexed(&self, dictionary_id: i64, indexed: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE dictionary_meta SET gloss_indexed = ?1 WHERE id = ?2",
+            rusqlite::params![indexed, dictionary_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_built_in(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM dictionary_meta WHERE built_in = 1 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn get_max_priority(&self) -> Result<Option<i32>> {
         let conn = self.conn.lock().unwrap();
-        let val: Option<i32> = conn
-            .query_row("SELECT MAX(priority) FROM dictionary_meta", [], |row| {
-                // MAX() returns NULL when table is empty; handle as None
-                let val: Option<i64> = row.get(0)?;
-                Ok(val.map(|v| v as i32))
-            })
-            .optional()?
-            .and_then(|x| x);
-        Ok(val)
+        let val: Option<i64> = conn.query_row(
+            "SELECT MAX(priority) FROM dictionary_meta",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(val.map(|v| v as i32))
     }
 
     /// id → display name for every dictionary, used for per-entry source
-    /// captions. Mirrors Android's `DictionaryProvider.dictionaryNames()`.
+    /// captions.
     pub fn dictionary_names(&self) -> Result<std::collections::HashMap<i64, String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT id, name FROM dictionary_meta")?;
@@ -286,6 +374,21 @@ impl DictionaryDatabase {
     // -------------------------------------------------------------------------
 
     pub fn insert_entries(&self, entries: &[DictionaryEntry]) -> Result<()> {
+        self.insert_entries_impl(entries, false)
+    }
+
+    /// Insert entries and, when `index_gloss` is true, write one
+    /// `dictionary_gloss` row per entry with its plain-text definitions. The
+    /// FTS triggers keep `dictionary_gloss_fts` in step.
+    pub fn insert_entries_with_gloss(
+        &self,
+        entries: &[DictionaryEntry],
+        index_gloss: bool,
+    ) -> Result<()> {
+        self.insert_entries_impl(entries, index_gloss)
+    }
+
+    fn insert_entries_impl(&self, entries: &[DictionaryEntry], index_gloss: bool) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         for entry in entries {
@@ -305,14 +408,23 @@ impl DictionaryDatabase {
                     &entry.jlpt,
                 ],
             )?;
+            if index_gloss {
+                let entry_id = tx.last_insert_rowid();
+                let text = crate::definition_format::plain_text(&entry.definitions);
+                tx.execute(
+                    "INSERT INTO dictionary_gloss (entry_id, dictionary_id, text)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![entry_id, entry.dictionary_id, text],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
     }
 
     /// Find entries matching any of the given texts (against kanji or reading).
-    /// Results are ordered by dictionary priority ascending, then entry popularity descending.
-    /// Equivalent to `DictionaryDao.findByTexts()` in Kotlin.
+    /// Only enabled dictionaries are searched. Results are ordered by
+    /// dictionary priority ascending, then entry popularity descending.
     pub fn find_by_texts(&self, texts: &[String]) -> Result<Vec<DictionaryEntry>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -333,7 +445,7 @@ impl DictionaryDatabase {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
 
-        // Bind texts twice — once for kanji IN, once for reading IN
+        // Bind texts twice — once for kanji IN, once for reading IN.
         let params: Vec<&dyn rusqlite::ToSql> = texts
             .iter()
             .map(|t| t as &dyn rusqlite::ToSql)
@@ -341,20 +453,7 @@ impl DictionaryDatabase {
             .collect();
 
         let entries = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-                Ok(DictionaryEntry {
-                    id: row.get(0)?,
-                    kanji: row.get(1)?,
-                    reading: row.get(2)?,
-                    definitions: row.get(3)?,
-                    rules: row.get(4)?,
-                    popularity: row.get(5)?,
-                    dictionary_id: row.get(6)?,
-                    onyomi: row.get(7)?,
-                    kunyomi: row.get(8)?,
-                    jlpt: row.get(9)?,
-                })
-            })?
+            .query_map(rusqlite::params_from_iter(params.iter()), entry_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(entries)
@@ -365,8 +464,6 @@ impl DictionaryDatabase {
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM dictionary", [], |row| row.get(0))?;
         Ok(count)
     }
-
-
 
     // -------------------------------------------------------------------------
     // Tag CRUD
@@ -394,7 +491,281 @@ impl DictionaryDatabase {
         Ok(())
     }
 
+    pub fn get_tags_for_dictionary(&self, dictionary_id: i64) -> Result<Vec<DictionaryTag>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, category, order_val, notes, popularity, dictionary_id
+             FROM dictionary_tag WHERE dictionary_id = ?1 ORDER BY id ASC",
+        )?;
+        let tags = stmt
+            .query_map([dictionary_id], |row| {
+                Ok(DictionaryTag {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    category: row.get(2)?,
+                    order: row.get(3)?,
+                    notes: row.get(4)?,
+                    popularity: row.get(5)?,
+                    dictionary_id: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(tags)
+    }
 
+    // -------------------------------------------------------------------------
+    // Gloss index CRUD + queries
+    // -------------------------------------------------------------------------
+
+    /// Insert raw gloss rows `(entry_id, dictionary_id, text)`. FTS triggers
+    /// keep the external-content index current.
+    pub fn insert_glosses(&self, rows: &[(i64, i64, String)]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (entry_id, dictionary_id, text) in rows {
+            tx.execute(
+                "INSERT INTO dictionary_gloss (entry_id, dictionary_id, text)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![entry_id, dictionary_id, text],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_glosses_for_dictionary(&self, dictionary_id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM dictionary_gloss WHERE dictionary_id = ?1",
+            [dictionary_id],
+        )?;
+        Ok(())
+    }
+
+    /// Rows needed to (re)build the gloss table, keyed by entry id. Returns
+    /// `(entry_id, definitions)` in id order so batching by offset is stable.
+    pub fn gloss_source_rows(
+        &self,
+        dictionary_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<(i64, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, definitions FROM dictionary
+             WHERE dictionary_id = ?1
+             ORDER BY id
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![dictionary_id, limit, offset],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Dictionaries whose gloss table has not been built yet. Built-in
+    /// dictionaries (the bundled pitch zip) are intentionally never indexed.
+    pub fn dictionaries_pending_gloss_index(&self) -> Result<Vec<DictionaryMeta>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, priority, enabled, built_in, catalog_id, gloss_indexed
+             FROM dictionary_meta
+             WHERE gloss_indexed = 0 AND built_in = 0
+             ORDER BY priority ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], meta_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn gloss_index_pending(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM dictionary_meta
+                 WHERE gloss_indexed = 0 AND built_in = 0 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Rebuild the FTS index from the content table. Triggers normally keep it
+    /// in sync; this is the recovery/backfill path after bulk rewrites.
+    pub fn rebuild_gloss_index(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO dictionary_gloss_fts(dictionary_gloss_fts) VALUES('rebuild')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Bounded literal-substring scan over stored definitions (fast pass;
+    /// mirrors Android's `findByDefinition`).
+    pub fn find_by_definition_scan(&self, query: &str, limit: usize) -> Result<Vec<DictionaryEntry>> {
+        let needle = query.to_lowercase();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.kanji, d.reading, d.definitions, d.rules, d.popularity,
+                    d.dictionary_id, d.onyomi, d.kunyomi, d.jlpt
+             FROM dictionary d
+             JOIN dictionary_meta m ON d.dictionary_id = m.id
+             WHERE m.enabled = 1
+               AND instr(lower(d.definitions), ?1) > 0
+             ORDER BY
+               CASE WHEN instr(lower(d.definitions), '\"' || ?1 || '\"') > 0 THEN 0 ELSE 1 END,
+               instr(lower(d.definitions), ?1) ASC,
+               m.priority ASC,
+               d.popularity DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![needle, limit as i64],
+                entry_from_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Slower fallback scan that strips the exact `"query":` JSON key spelling
+    /// first, so a word like `content` does not match every structured row's
+    /// JSON keys.
+    pub fn find_by_definition_excluding_keys(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<DictionaryEntry>> {
+        let needle = query.to_lowercase();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.kanji, d.reading, d.definitions, d.rules, d.popularity,
+                    d.dictionary_id, d.onyomi, d.kunyomi, d.jlpt
+             FROM dictionary d
+             JOIN dictionary_meta m ON d.dictionary_id = m.id
+             WHERE m.enabled = 1
+               AND instr(
+                   lower(replace(d.definitions, '\"' || ?1 || '\":', '')),
+                   ?1
+               ) > 0
+             ORDER BY
+               CASE WHEN instr(lower(d.definitions), '\"' || ?1 || '\"') > 0 THEN 0 ELSE 1 END,
+               instr(lower(d.definitions), ?1) ASC,
+               m.priority ASC,
+               d.popularity DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![needle, limit as i64],
+                entry_from_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Indexed English-gloss lookup: FTS rowids map back to dictionary rows.
+    pub fn find_by_definition_fts(
+        &self,
+        fts_query: &str,
+        limit: usize,
+    ) -> Result<Vec<DictionaryEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT d.id, d.kanji, d.reading, d.definitions, d.rules, d.popularity,
+                    d.dictionary_id, d.onyomi, d.kunyomi, d.jlpt
+             FROM dictionary d
+             JOIN dictionary_meta m ON d.dictionary_id = m.id
+             JOIN dictionary_gloss g ON g.entry_id = d.id
+             JOIN dictionary_gloss_fts f ON f.rowid = g.id
+             WHERE f.text MATCH ?1
+               AND m.enabled = 1
+             ORDER BY m.priority ASC, d.popularity DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![fts_query, limit as i64],
+                entry_from_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // -------------------------------------------------------------------------
+    // Bookmark CRUD
+    // -------------------------------------------------------------------------
+
+    /// Insert with IGNORE semantics: returns true when a row was inserted,
+    /// false when the natural key already existed.
+    pub fn insert_bookmark(
+        &self,
+        kanji: &str,
+        reading: &str,
+        dictionary_name: &str,
+        definitions_text: &str,
+        created_at: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO bookmark
+             (kanji, reading, dictionary_name, definitions_text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![kanji, reading, dictionary_name, definitions_text, created_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Delete by natural key; returns true when a row was removed.
+    pub fn delete_bookmark(&self, key: &BookmarkKey) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM bookmark
+             WHERE kanji = ?1 AND reading = ?2 AND dictionary_name = ?3",
+            rusqlite::params![key.kanji, key.reading, key.dictionary_name],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn is_bookmarked(&self, key: &BookmarkKey) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM bookmark
+                 WHERE kanji = ?1 AND reading = ?2 AND dictionary_name = ?3 LIMIT 1",
+                rusqlite::params![key.kanji, key.reading, key.dictionary_name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn get_all_bookmarks(&self) -> Result<Vec<crate::data::bookmarks::Bookmark>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kanji, reading, dictionary_name, definitions_text, created_at
+             FROM bookmark ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::data::bookmarks::Bookmark {
+                    id: row.get(0)?,
+                    kanji: row.get(1)?,
+                    reading: row.get(2)?,
+                    dictionary_name: row.get(3)?,
+                    definitions_text: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -440,14 +811,100 @@ mod tests {
     }
 
     #[test]
-    fn old_schema_gains_built_in_and_catalog_id_columns() {
-        let dir = std::env::temp_dir().join(format!("ijd_db_migrate_{}", std::process::id()));
+    fn dictionaries_are_ordered_by_priority_and_metadata_updates_round_trip() {
+        let db = temp_db("order");
+        let first = db.insert_dictionary("First", 5).unwrap();
+        let second = db.insert_dictionary("Second", 1).unwrap();
+        assert_eq!(
+            db.get_all_dictionaries()
+                .unwrap()
+                .into_iter()
+                .map(|d| d.name)
+                .collect::<Vec<_>>(),
+            vec!["Second", "First"]
+        );
+        db.update_dictionary_priority(first, 0).unwrap();
+        db.update_dictionary_name(first, "Renamed").unwrap();
+        let all = db.all_dictionaries().unwrap();
+        assert_eq!(all[0].name, "Renamed");
+        assert_eq!(all[1].id, second);
+
+        let built = db
+            .insert_dictionary_with("Bundled", 9, true, Some("pitch"))
+            .unwrap();
+        assert!(db.has_built_in().unwrap());
+        db.set_dictionary_built_in(built, false).unwrap();
+        assert!(!db.has_built_in().unwrap());
+    }
+
+    #[test]
+    fn deleting_a_dictionary_removes_entries_tags_and_glosses() {
+        let db = temp_db("delete");
+        let did = db.insert_dictionary("Ask", 0).unwrap();
+        db.insert_entries_with_gloss(
+            &[DictionaryEntry::new(
+                "食".into(),
+                "しょく".into(),
+                r#"["eat"]"#.into(),
+                String::new(),
+                0,
+                did,
+            )],
+            true,
+        )
+        .unwrap();
+        db.insert_tags(&[DictionaryTag {
+            id: 0,
+            name: "v1".into(),
+            category: "pos".into(),
+            order: 1,
+            notes: String::new(),
+            popularity: 0,
+            dictionary_id: did,
+        }])
+        .unwrap();
+        assert_eq!(db.get_entry_count().unwrap(), 1);
+        assert_eq!(db.get_tags_for_dictionary(did).unwrap().len(), 1);
+
+        db.delete_dictionary(did).unwrap();
+        assert_eq!(db.get_entry_count().unwrap(), 0);
+        assert!(db.get_all_dictionaries().unwrap().is_empty());
+        assert!(db.get_tags_for_dictionary(did).unwrap().is_empty());
+        // The FTS index no longer finds the deleted dictionary's gloss.
+        assert!(db.find_by_definition_fts("eat*", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_dictionary_by_name_replaces_and_cleans_everything() {
+        let db = temp_db("delete_name");
+        let did = db.insert_dictionary("Ask", 0).unwrap();
+        db.insert_entries_with_gloss(
+            &[DictionaryEntry::new(
+                "食".into(),
+                "しょく".into(),
+                r#"["eat"]"#.into(),
+                String::new(),
+                0,
+                did,
+            )],
+            true,
+        )
+        .unwrap();
+        db.delete_dictionary_by_name("Ask").unwrap();
+        assert_eq!(db.get_entry_count().unwrap(), 0);
+        assert!(db.get_all_dictionaries().unwrap().is_empty());
+        assert!(db.find_by_definition_fts("eat*", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_schema_with_wrong_user_version_is_reset_to_the_fresh_schema() {
+        let dir = std::env::temp_dir().join(format!("ijd_db_reset_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.db");
         {
-            // A pre-bundled-dictionary database: dictionary_meta has only the
-            // original four columns, plus a row that must survive the upgrade.
+            // What an old PC/Room database looks like: old tables, no
+            // user_version, rows that must not survive the fresh-schema reset.
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
                 "CREATE TABLE dictionary_meta (
@@ -456,52 +913,91 @@ mod tests {
                      priority INTEGER NOT NULL DEFAULT 0,
                      enabled INTEGER NOT NULL DEFAULT 1
                  );
-                 INSERT INTO dictionary_meta (name, priority) VALUES ('KANJIDIC [old]', 0);",
+                 CREATE TABLE dictionary (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     kanji TEXT NOT NULL,
+                     reading TEXT NOT NULL,
+                     definitions TEXT NOT NULL DEFAULT '',
+                     rules TEXT NOT NULL DEFAULT '',
+                     popularity INTEGER NOT NULL DEFAULT 0,
+                     dictionary_id INTEGER NOT NULL
+                 );
+                 INSERT INTO dictionary_meta (name, priority) VALUES ('KANJIDIC [old]', 0);
+                 INSERT INTO dictionary (kanji, reading, dictionary_id) VALUES ('食', 'しょく', 1);",
             )
             .unwrap();
         }
 
         let db = DictionaryDatabase::open(&path).unwrap();
-        let dicts = db.get_all_dictionaries().unwrap();
-        assert_eq!(dicts.len(), 1, "migration must not touch existing rows");
-        assert_eq!(dicts[0].name, "KANJIDIC [old]");
-        assert!(!dicts[0].built_in);
-        assert_eq!(dicts[0].catalog_id, None);
+        assert!(
+            db.get_all_dictionaries().unwrap().is_empty(),
+            "a mismatched schema is dropped, not migrated"
+        );
+        assert_eq!(db.get_entry_count().unwrap(), 0);
 
-        db.set_dictionary_built_in(dicts[0].id, true).unwrap();
-        assert!(db.get_all_dictionaries().unwrap()[0].built_in);
+        // Fresh schema supports every unified table.
+        let did = db
+            .insert_dictionary_with("Ask", 0, false, Some("ask"))
+            .unwrap();
+        db.insert_entries_with_gloss(
+            &[DictionaryEntry::new(
+                "食".into(),
+                "しょく".into(),
+                r#"["eat"]"#.into(),
+                String::new(),
+                0,
+                did,
+            )],
+            true,
+        )
+        .unwrap();
+        assert_eq!(db.find_by_definition_fts("eat*", 10).unwrap().len(), 1);
+        assert!(db
+            .insert_bookmark("食", "しょく", "Ask", "eat", 1)
+            .unwrap());
+
+        let version: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
-    /// The app used to bundle Jitendex and KANJIDIC too; their legacy built-in
-    /// flags are cleared on open (they are ordinary, deletable catalog rows
-    /// now), while the pitch asset that still ships keeps its marker.
     #[test]
-    fn legacy_bundled_flags_clear_except_the_pitch_asset() {
-        let dir = std::env::temp_dir().join(format!("ijd_db_builtin_{}", std::process::id()));
+    fn schema_version_mismatch_also_resets_a_current_versioned_database() {
+        let dir = std::env::temp_dir().join(format!("ijd_db_bump_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("legacy.db");
-
-        // What the three-way bundle left behind.
+        let path = dir.join("future.db");
         let db = DictionaryDatabase::open(&path).unwrap();
-        let jitendex = db
-            .insert_dictionary_with("Jitendex.org [2026-08-11]", 0, true, Some("jitendex"))
-            .unwrap();
-        let pitch = db
-            .insert_dictionary_with(
-                "Kanjium Pitch Accents",
-                1,
-                true,
-                Some("kanjium-pitch-accents"),
-            )
-            .unwrap();
+        db.insert_dictionary("Keep?", 0).unwrap();
         drop(db);
-
-        // Re-opening runs the cleanup.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
         let db = DictionaryDatabase::open(&path).unwrap();
-        let metas = db.get_all_dictionaries().unwrap();
-        let built = |id: i64| metas.iter().find(|d| d.id == id).unwrap().built_in;
-        assert!(!built(jitendex), "Jitendex is a deletable catalog row now");
-        assert!(built(pitch), "the shipped pitch asset stays built in");
+        assert!(db.get_all_dictionaries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tags_round_trip() {
+        let db = temp_db("tags");
+        let did = db.insert_dictionary("Tagged", 0).unwrap();
+        db.insert_tags(&[DictionaryTag {
+            id: 0,
+            name: "n".into(),
+            category: "pos".into(),
+            order: 2,
+            notes: "noun".into(),
+            popularity: 1,
+            dictionary_id: did,
+        }])
+        .unwrap();
+        let tags = db.get_tags_for_dictionary(did).unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "n");
+        assert_eq!(tags[0].notes, "noun");
     }
 }

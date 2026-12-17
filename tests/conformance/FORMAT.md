@@ -3,8 +3,19 @@
 One corpus of pipeline cases that both codebases run from their own test
 suites (ticket `pipeline-sharing/01`). Each case is a single JSON file in
 `cases/` plus, for image-level cases, a synthetic input PNG in `images/`.
-The PC harness is `jpdict-core/src/conformance.rs` (runs under `cargo test`);
-the Android runner is a follow-up (see the ticket comments).
+The PC harness is `jpdict-core/src/conformance.rs` (runs under `cargo test`).
+The Android runner is `app/src/test/java/com/holopengin/instantjpdict/ConformanceCorpusTest.kt`
+in the InstantJPDict repo: it reads the mirrored cases from
+`app/src/test/resources/conformance/cases/` and the shared images/fixtures
+from `app/src/test/resources/conformance/images/` (all top-level PNGs plus the
+nested `char_placement/` and `recognition/` fixtures), while the PC-hosted
+inference kinds (`detection`, `recognition`, `char_placement`) stay
+Android-manual and are listed with their reasons in the runner.
+`tools/sync_ppocr_core.sh --check` (PC repo) verifies the mobile cases and all
+images against this directory and the generated
+`app/src/test/resources/conformance/PIN.txt`; `--update` mirrors them
+recursively and rewrites that pin. See the mobile conformance README for the
+Android-side description.
 
 ## Why this directory
 

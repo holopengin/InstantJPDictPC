@@ -69,18 +69,21 @@ on it directly; nothing is written to `~/Pictures/Screenshots`.
 
 ```
 src/                desktop binary: UI, capture, settings
-jpdict-core/        UI-free OCR & dictionary pipeline
-assets/             models, dictionary data, licenses
-fonts/              bundled Noto Sans/Serif JP
+jpdict-core/        shared UI-free OCR, data, state and settings pipeline
+jpdict-ui/          shared Rune UI crate (theme, widgets, overlay, entry, app screens)
+assets/             models, bundled dictionary, catalogue, licenses/notices
+fonts/              canonical bundled Noto Sans/Serif JP (mirrored from Android)
 native/             shared PP-OCRv6 / kana ncnn C++ cores
 tests/              integration tests + shared conformance corpus
 test_images/        OCR fixtures
-tools/              ncnn build and mobile-sync scripts
+tools/              ncnn build, mobile-sync and Rune-pin checks
 packaging/          .desktop file, icon, AppImage build
 docs/pipeline/      pipeline invariant specifications
+NOTICES.md          desktop third-party notices and licence summary
 ```
 
 ## License
 
 AGPL-3.0-or-later. Third-party assets and their licenses are documented under
-`assets/licenses/` and next to each asset.
+`assets/licenses/` (shared with Android) and in [NOTICES.md](NOTICES.md);
+per-asset provenance sits next to each asset.

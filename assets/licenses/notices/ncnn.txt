@@ -1,0 +1,39 @@
+ncnn — vendored neural-network inference library (OCR engine)
+============================================================
+
+Bundled as   : lib/arm64-v8a/libnav_graph_core.so — ncnn is statically linked
+               into the Rust OCR library by jpdict-core's `native` build (the
+               shared PP-OCRv6 C++ core compiled by build.rs).
+Vendored at  : app/src/main/cpp/ncnn/include (headers) and
+               app/src/main/cpp/ncnn/lib/arm64-v8a/libncnn.a (Git LFS)
+Licence      : BSD 3-Clause — Copyright (C) 2017 Tencent. All rights reserved.
+Licence text : licenses/texts/bsd-3-clause-ncnn.txt
+               (LICENSE.txt exactly as published at the pinned commit below; it
+               also reproduces the notices for the third-party components ncnn
+               itself contains — e.g. the zlib-licensed neon/sse/avx mathfun
+               headers — so nothing further is needed for those.)
+
+Upstream     : https://github.com/Tencent/ncnn
+Built from   : https://github.com/holopengin/ncnn
+Pinned ref   : 44d6b00574df0112f66df7569a7620b437a25f71 (rebase/upstream-2026-11-07,
+               FORK_PIN in tools/build_ncnn.sh). Rebased onto Tencent/ncnn
+               437f18f7; the model-conversion base 2130e00 is documented in
+               docs/ncnn-conversion.md.
+Build script : tools/build_ncnn.sh — clones the fork at the pin, enforces the
+               required patches by marker grep and enforces the resulting blob
+               (libncnn.a must contain the fused-GELU code) before it may ship.
+
+Where the licence text came from
+--------------------------------
+
+  https://raw.githubusercontent.com/holopengin/ncnn/44d6b00574df0112f66df7569a7620b437a25f71/LICENSE.txt
+
+Modifications
+-------------
+
+The vendored library is the fork above, not upstream ncnn: three local fixes are
+merged into it (int8 1x1 convolution on flattened 1D blobs, ConvolutionDepthWise
+int8 scale terms 201/202, and fused GELU activation type 7). The `git format-patch`
+mboxes are kept as a record in third_party/ncnn-patches/; they are modifications to
+BSD-3-Clause source and are distributed under the same licence. Copyright over the
+unmodified parts remains with Tencent and ncnn's other contributors.

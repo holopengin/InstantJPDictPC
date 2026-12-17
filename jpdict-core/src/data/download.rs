@@ -10,11 +10,16 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::Path;
 
+#[cfg(feature = "download")]
 use crate::data::catalog::CatalogEntry;
 
 /// Download `entry` to `dest`, hashing while it streams, and verify the pins.
 /// `on_progress` receives `(written, total)`; the total is the pinned size.
 /// `dest` is deleted on any failure.
+///
+/// The HTTP transport (`ureq`) lives behind the `download` feature; Android
+/// uses its platform HTTP client and still shares [`verify_file`].
+#[cfg(feature = "download")]
 pub fn download_verified(
     entry: &CatalogEntry,
     dest: &Path,
@@ -27,6 +32,41 @@ pub fn download_verified(
     let mut reader = response.into_reader();
     write_verified(&mut reader, dest, entry.bytes, &entry.sha256, on_progress)
         .with_context(|| format!("verified install failed for {}", entry.name))
+}
+
+/// Verify an already-downloaded file against the catalog's pinned byte size
+/// and SHA-256. Deletes the file when it does not match, so a corrupt or
+/// truncated download can never be imported.
+pub fn verify_file(path: &Path, expected_bytes: u64, expected_sha256: &str) -> Result<()> {
+    let result = (|| -> Result<()> {
+        let mut file =
+            std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("cannot stat {}", path.display()))?;
+        let actual_bytes = metadata.len();
+        if actual_bytes != expected_bytes {
+            bail!("size mismatch: got {actual_bytes} bytes, expected {expected_bytes}");
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        if digest != expected_sha256 {
+            bail!("SHA-256 mismatch: got {digest}, expected {expected_sha256}");
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 /// Stream `reader` into `dest`, hashing as it goes, then check the pinned size
@@ -135,5 +175,30 @@ mod tests {
         )
         .is_err());
         assert!(!dest.exists(), "hash mismatch leaves no file");
+    }
+
+    #[test]
+    fn verify_file_accepts_matching_pins_and_deletes_mismatches() {
+        let payload: Vec<u8> = (0..150_000u32).map(|i| (i % 239) as u8).collect();
+        let good = temp_path("verify_good");
+        std::fs::write(&good, &payload).unwrap();
+        verify_file(&good, payload.len() as u64, &sha256_hex(&payload))
+            .expect("matching file verifies");
+        assert!(good.exists());
+        let _ = std::fs::remove_file(&good);
+
+        let bad_size = temp_path("verify_bad_size");
+        std::fs::write(&bad_size, &payload).unwrap();
+        assert!(verify_file(&bad_size, payload.len() as u64 + 1, &sha256_hex(&payload)).is_err());
+        assert!(!bad_size.exists(), "size mismatch deletes the file");
+
+        let bad_hash = temp_path("verify_bad_hash");
+        std::fs::write(&bad_hash, &payload).unwrap();
+        assert!(verify_file(&bad_hash, payload.len() as u64, &"0".repeat(64)).is_err());
+        assert!(!bad_hash.exists(), "hash mismatch deletes the file");
+
+        let missing = temp_path("verify_missing");
+        let _ = std::fs::remove_file(&missing);
+        assert!(verify_file(&missing, 1, &"0".repeat(64)).is_err());
     }
 }

@@ -38,6 +38,10 @@ pub struct DictionaryMeta {
     /// `catalogId`: the settings window matches a row to a catalog entry by
     /// this id or by the entry's stable title family.
     pub catalog_id: Option<String>,
+    /// Completion marker for the English gloss index (`dictionary_gloss`).
+    /// Set after the rows have been written for this dictionary.
+    #[serde(default)]
+    pub gloss_indexed: bool,
 }
 
 /// A tag from a dictionary tag bank.

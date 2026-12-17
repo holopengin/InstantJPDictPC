@@ -13,13 +13,19 @@ cc = "1"
 
 [features]
 # Feature contract (see FEATURES.md for the module table):
-# - `default` is the full desktop stack: native inference + SQLite DB.
+# - `default` is the full desktop stack: native inference + SQLite data layer
+#   + catalog HTTP downloads.
 # - `--no-default-features` is the pure-Rust algorithm surface only
 #   (`nav_graph` + its `models` surface, plus the other toolchain-free
 #   modules); it builds with no C++ toolchain, no ncnn sources, no prefix.
-default = ["native", "db"]
+# - `db` is the shared SQLite dictionary stack (bundled SQLite, Yomitan ZIP
+#   import, SHA-256 verification, gloss index, bookmarks). It has no HTTP
+#   client and no C++ toolchain, so Android can enable it without `ureq`.
+# - `download` adds the desktop `ureq` catalog HTTP client on top of `db`.
+default = ["native", "db", "download"]
 native = ["dep:image", "dep:imageproc", "dep:fast_image_resize"]
-db = ["dep:rusqlite", "dep:zip", "dep:ureq", "dep:sha2"]
+db = ["dep:rusqlite", "dep:zip", "dep:sha2"]
+download = ["db", "dep:ureq"]
 
 [dependencies]
 # Image processing (detection letterbox, recognition crops, test inputs)

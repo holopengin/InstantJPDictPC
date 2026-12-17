@@ -70,15 +70,19 @@ pub mod kana_size;
 #[cfg(feature = "db")]
 pub mod lookup;
 pub mod lookup_core;
+pub mod manual_lookup;
 pub mod merge_boxes;
 pub mod models;
 pub mod nav_graph;
 mod nav_graph_index;
 #[cfg(feature = "native")]
 pub mod ocr_engine;
+pub mod overlay;
 pub mod overlay_font;
+pub mod overlay_session;
 #[cfg(feature = "db")]
 pub mod overlay_state;
+pub mod screen_text;
 #[cfg(feature = "native")]
 pub mod page_ocr;
 #[cfg(feature = "native")]

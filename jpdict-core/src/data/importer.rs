@@ -152,19 +152,22 @@ impl<'a> DictionaryImporter<'a> {
                 BankType::Term => {
                     let entries = parse_term_bank(&content, did)?;
                     let c = entries.len();
-                    self.db.insert_entries(&entries)?;
+                    self.db
+                        .insert_entries_with_gloss(&entries, !options.built_in)?;
                     c
                 }
                 BankType::Kanji => {
                     let entries = parse_kanji_bank(&content, did)?;
                     let c = entries.len();
-                    self.db.insert_entries(&entries)?;
+                    self.db
+                        .insert_entries_with_gloss(&entries, !options.built_in)?;
                     c
                 }
                 BankType::TermMeta => {
                     let entries = parse_term_meta_bank(&content, did)?;
                     let c = entries.len();
-                    self.db.insert_entries(&entries)?;
+                    self.db
+                        .insert_entries_with_gloss(&entries, !options.built_in)?;
                     c
                 }
             };
@@ -204,6 +207,12 @@ impl<'a> DictionaryImporter<'a> {
             }
         }
 
+        // The gloss rows (and their FTS triggers) were written alongside each
+        // non-built-in bank; record completion only after every bank landed.
+        if let Some(id) = dictionary_id {
+            self.db.set_dictionary_gloss_indexed(id, true)?;
+        }
+
         // `built_in` is the completion marker, not a label. Flipping it only
         // after every bank is written means an import killed part-way leaves a
         // non-built-in row, so the next launch imports again instead of
@@ -214,7 +223,12 @@ impl<'a> DictionaryImporter<'a> {
             }
         }
 
-        println!("Imported {} entries from '{}'", total_processed, dict_title);
+        log::info!(
+            "Imported {} entries from '{}' ({})",
+            total_processed,
+            dict_title,
+            if options.built_in { "built-in" } else { "user" }
+        );
         Ok(total_processed)
     }
 }
@@ -321,5 +335,123 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kanji, "ok");
         assert_eq!(db.get_entry_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn import_writes_gloss_rows_for_non_built_in_and_marks_the_index() {
+        let dir = scratch_dir("gloss_user");
+        let db = DictionaryDatabase::open(dir.join("dict.db")).unwrap();
+        let zip_path = dir.join("ask.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("index.json", r#"{"title":"Ask"}"#),
+                (
+                    "term_bank_1.json",
+                    r#"[["食べる","たべる","","",0,["to eat"],1,"v1"]]"#,
+                ),
+            ],
+        );
+        DictionaryImporter::new(&db)
+            .import_zip(&zip_path, None)
+            .unwrap();
+        let meta = db.find_dictionary_by_name("Ask").unwrap().unwrap();
+        assert!(meta.gloss_indexed);
+        assert!(!meta.built_in);
+        assert_eq!(
+            db.find_by_definition_fts("eat*", 10).unwrap().len(),
+            1,
+            "gloss rows and FTS index must be populated during import"
+        );
+        assert!(!crate::data::gloss::gloss_index_pending(&db).unwrap());
+        let found = crate::data::gloss::search_definitions(&db, "eat", 50).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kanji, "食べる");
+    }
+
+    #[test]
+    fn built_in_import_skips_gloss_rows() {
+        let dir = scratch_dir("gloss_builtin");
+        let db = DictionaryDatabase::open(dir.join("dict.db")).unwrap();
+        let zip_path = dir.join("kanjium.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("index.json", r#"{"title":"Kanjium"}"#),
+                (
+                    "term_meta_bank_1.json",
+                    r#"[["分","pitch",{"reading":"ぶん","pitches":[{"position":1}]}]]"#,
+                ),
+            ],
+        );
+        DictionaryImporter::new(&db)
+            .import_zip_with(
+                &zip_path,
+                None,
+                ImportOptions {
+                    built_in: true,
+                    catalog_id: Some("kanjium-pitch-accents".into()),
+                },
+            )
+            .unwrap();
+        let meta = db.find_dictionary_by_name("Kanjium").unwrap().unwrap();
+        assert!(meta.built_in);
+        assert!(meta.gloss_indexed);
+        assert!(db.find_by_definition_fts("pitch*", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn banks_are_processed_in_numeric_order_with_progress_callbacks() {
+        let dir = scratch_dir("bank_order");
+        let db = DictionaryDatabase::open(dir.join("dict.db")).unwrap();
+        let zip_path = dir.join("ordered.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("index.json", r#"{"title":"Ordered"}"#),
+                (
+                    "term_bank_10.json",
+                    r#"[["十","じゅう","","",0,["ten"],10,""]]"#,
+                ),
+                (
+                    "term_bank_2.json",
+                    r#"[["二","に","","",0,["two"],2,""]]"#,
+                ),
+                (
+                    "term_bank_1.json",
+                    r#"[["一","いち","","",0,["one"],1,""]]"#,
+                ),
+            ],
+        );
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        DictionaryImporter::new(&db)
+            .import_zip(
+                &zip_path,
+                Some(Box::new(move |progress| {
+                    seen_cb.lock().unwrap().push((
+                        progress.current_file,
+                        progress.banks_done,
+                        progress.banks_total,
+                        progress.entries_imported,
+                    ));
+                })),
+            )
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.iter().map(|(file, _, _, _)| file.as_str()).collect::<Vec<_>>(),
+            vec![
+                "term_bank_1.json",
+                "term_bank_2.json",
+                "term_bank_10.json"
+            ]
+        );
+        assert_eq!(
+            seen.iter().map(|(_, _, _, entries)| *entries).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(seen.iter().all(|(_, done, total, _)| *done <= *total && *total == 3));
+        assert_eq!(db.get_entry_count().unwrap(), 3);
     }
 }

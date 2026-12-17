@@ -10,15 +10,15 @@ use std::collections::{HashMap, HashSet};
 use crate::data::models::DictionaryEntry;
 use crate::definition_format;
 use crate::models::{
-    DeinflectionChain, FormattedEntry, FormattedHeadword, FormattedReadingGroup, FormattedSense,
-    FormattedSenseGroup, TermMatch,
+    BookmarkCandidate, DeinflectionChain, FormattedEntry, FormattedHeadword,
+    FormattedReadingGroup, FormattedSense, FormattedSenseGroup, TermMatch,
 };
 use crate::util::deinflector::{DeinflectionResult, Deinflector};
 use crate::util::{japanese, pitch};
 use crate::yomitan_parse;
 
 /// Owned result of a dictionary lookup.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LookupOutcome {
     pub matches: Vec<FormattedEntry>,
     pub max_len: usize,
@@ -83,6 +83,20 @@ pub fn expand_max_len(active_all_chars: &[String], global_idx: usize, max_len: u
         }
     }
     expanded
+}
+
+/// The matched surface text, taken across the whole OCR stream rather than
+/// only the tapped line, so a word that crosses a line boundary keeps its
+/// trailing kanji lookups. Full-width spaces (U+3000 placeholders) are skipped
+/// the same way [`following_text`] filters them.
+pub fn matched_term_at(active_all_chars: &[String], global_idx: usize, term_len: usize) -> String {
+    active_all_chars
+        .iter()
+        .skip(global_idx)
+        .filter(|c| c.as_str() != "\u{3000}")
+        .take(term_len)
+        .cloned()
+        .collect()
 }
 
 /// Prepare search candidates from the following text.
@@ -588,11 +602,32 @@ pub fn format_dictionary_results(
                 });
             }
 
+            let bookmark = dict_names.get(&dictionary_id).and_then(|name| {
+                let (kanji, reading) = reading_groups.iter().find_map(|group| {
+                    group
+                        .headwords
+                        .first()
+                        .map(|headword| (headword.kanji.clone(), group.reading.clone()))
+                })?;
+                let rows: Vec<String> = dict_entries
+                    .iter()
+                    .map(|entry| entry.definitions.clone())
+                    .collect();
+                Some(BookmarkCandidate {
+                    kanji,
+                    reading,
+                    dictionary_name: name.clone(),
+                    definitions_text: definition_format::plain_all_text(&rows),
+                })
+            });
+
             entries.push(FormattedEntry {
                 term: term_match.term.clone(),
                 reading_groups,
                 deinflection: term_match.chain.clone(),
                 dictionary_name: dict_names.get(&dictionary_id).cloned(),
+                bookmark,
+                bookmark_saved: false,
             });
         }
     }

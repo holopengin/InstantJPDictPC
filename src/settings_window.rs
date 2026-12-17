@@ -684,7 +684,7 @@ impl SettingsWindow {
             .hover(lighten(DANGER, 0.1))
             .cursor(rune::Cursor::Pointer)
             .center()
-            .on_press_tx(|_: &mut S, tx| tx.quit())
+            .on_press(|_: &mut S, tx: &mut rune::Tx| tx.quit())
             .child(
                 text("×")
                     .font(TextStyle::new(22.0, 500.0))
