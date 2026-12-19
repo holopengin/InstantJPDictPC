@@ -861,6 +861,98 @@ mod tests {
     }
 
     #[test]
+    fn neighbors_strip_can_be_touch_dragged() {
+        let mut model = sample_overlay();
+        model.neighbors = Some(NeighborsModel {
+            lines: vec![NeighborLineModel {
+                line: 0,
+                chars: (0..40).map(|i| char::from_u32(0x3042 + (i % 40)).unwrap().to_string()).collect(),
+            }],
+            selected_line: 0,
+            selected_char: 0,
+        });
+        let (sink, _queue): (ActionSink<OverlayAction>, ActionQueue<OverlayAction>) =
+            ActionSink::queue();
+        let state = OverlayState {
+            model,
+            layout: OverlayLayout::default(),
+            resources: OverlayResources::default(),
+            theme: theme::overlay_theme(),
+            actions: sink,
+        };
+        let mut rt = rune::Runtime::new(
+            state,
+            overlay_surface,
+            (411.0, 914.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (_strip_x, strip_y) = rt.find("neighbor-strip").expect("neighbor strip");
+        let (x, y) = (200.0, strip_y);
+        rt.touch(1, rune::TouchPhase::Started, x, y, 0.0);
+        rt.frame(0.016);
+        for (i, dx) in [20.0f32, 60.0, 120.0].into_iter().enumerate() {
+            rt.touch(1, rune::TouchPhase::Moved, x - dx, y, 0.016 * (i as f64 + 1.0));
+            rt.frame(0.016 * (i as f64 + 2.0));
+        }
+        rt.touch(1, rune::TouchPhase::Ended, x - 120.0, y, 0.1);
+        rt.frame(0.2);
+        let (ox, _) = rt.scroll_offset_f64("neighbor-strip").unwrap_or((0.0, 0.0));
+        assert!(ox > 10.0, "neighbor strip did not scroll: offset {ox}");
+    }
+
+    #[test]
+    fn neighbor_column_can_be_touch_dragged_in_landscape() {
+        let mut model = sample_overlay();
+        model.image_width = 1600;
+        model.image_height = 800;
+        model.neighbors = Some(NeighborsModel {
+            lines: (0..20)
+                .map(|l| NeighborLineModel {
+                    line: l,
+                    chars: (0..6)
+                        .map(|i| char::from_u32((0x3042 + ((l * 6 + i) % 40)) as u32).unwrap().to_string())
+                        .collect(),
+                })
+                .collect(),
+            selected_line: 0,
+            selected_char: 0,
+        });
+        let (sink, _queue): (ActionSink<OverlayAction>, ActionQueue<OverlayAction>) =
+            ActionSink::queue();
+        let state = OverlayState {
+            model,
+            layout: OverlayLayout {
+                sheet_style: SheetStyle::SideColumn { right: true },
+                viewport: (800.0, 400.0),
+                side_column_width: 240.0,
+                ..Default::default()
+            },
+            resources: OverlayResources::default(),
+            theme: theme::overlay_theme(),
+            actions: sink,
+        };
+        let mut rt = rune::Runtime::new(
+            state,
+            overlay_surface,
+            (800.0, 400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (cx, cy) = rt.find("neighbor-selected-0-0").expect("chip");
+        rt.touch(1, rune::TouchPhase::Started, cx, cy, 0.0);
+        rt.frame(0.016);
+        for (i, dy) in [20.0f32, 60.0, 120.0].into_iter().enumerate() {
+            rt.touch(1, rune::TouchPhase::Moved, cx, cy - dy, 0.016 * (i as f64 + 1.0));
+            rt.frame(0.016 * (i as f64 + 2.0));
+        }
+        rt.touch(1, rune::TouchPhase::Ended, cx, cy - 120.0, 0.2);
+        rt.frame(0.3);
+        let (_, oy) = rt.scroll_offset_f64("neighbor-column").unwrap_or((0.0, 0.0));
+        assert!(oy > 10.0, "neighbor column did not scroll: offset {oy}");
+    }
+
+    #[test]
     fn overlay_alternatives_panel_with_side_column_flow() {
         let mut model = sample_overlay();
         model.panel = Some(PanelKind::Alternatives);

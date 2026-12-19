@@ -199,7 +199,7 @@ pub fn neighbors_strip(
     }
 
     if vertical {
-        let mut column = el()
+        let mut column = col()
             .key(strip_key)
             .w(layout.width.max(1.0))
             .h(layout.viewport_h.max(1.0))
@@ -222,7 +222,7 @@ pub fn neighbors_strip(
         }
         column
     } else {
-        let strip = el()
+        let strip = row()
             .key(strip_key)
             .pin(
                 Some(layout.left_pin.unwrap_or(theme::chips::STRIP_INSET)),

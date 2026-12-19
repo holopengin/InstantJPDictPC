@@ -251,9 +251,11 @@ pub fn lookup_panel(
         show_bookmark: model.show_bookmark,
         bookmark_saved: false,
         bookmark_key: None,
-        text_width: layout
+        text_width: (layout
             .content_width
-            .unwrap_or(theme::sheet::DESCRIPTION_WIDTH),
+            .unwrap_or(theme::sheet::DESCRIPTION_WIDTH)
+            - entry::ENTRY_CARD_PADDING * 2.0)
+            .max(1.0),
         show_copy_actions: true,
     };
 
@@ -391,6 +393,107 @@ mod tests {
             &PanelPlacement::sheet(300.0, false, None, Some(0.0)),
             &s.actions,
         ))
+    }
+
+    #[test]
+    fn example_text_stays_inside_card_with_bundled_font() {
+        use crate::entry::UiEntry;
+        use jpdict_core::models::{
+            DefinitionNode, ExampleNode, FormattedEntry, FormattedHeadword,
+            FormattedReadingGroup, FormattedSense, FormattedSenseGroup,
+        };
+        let long_jp = "これはとても長い例文で、辞書の例文ボックスの中で折り返されなければなりません。".repeat(2);
+        let entry = FormattedEntry {
+            term: "食べる".into(),
+            reading_groups: vec![FormattedReadingGroup {
+                reading: "たべる".into(),
+                headwords: vec![FormattedHeadword {
+                    kanji: "食べる".into(),
+                    onyomi: None,
+                    kunyomi: None,
+                }],
+                sense_groups: vec![FormattedSenseGroup {
+                    tags: vec![],
+                    senses: vec![FormattedSense {
+                        index: 1,
+                        nodes: vec![
+                            DefinitionNode::Text("to eat".into()),
+                            DefinitionNode::Example(ExampleNode {
+                                japanese: None,
+                                english: None,
+                                content: vec![],
+                                parts: vec![vec![DefinitionNode::Text(long_jp.clone())]],
+                            }),
+                        ],
+                    }],
+                    is_forms: false,
+                    header: vec![],
+                    trailing: vec![],
+                }],
+                is_kanji_entry: false,
+                pitch_positions: vec![],
+                render_senses: true,
+            }],
+            deinflection: None,
+            dictionary_name: Some("Jitendex".into()),
+            bookmark: None,
+            bookmark_saved: false,
+        };
+        let mut model = sample_lookup();
+        model.entries = vec![UiEntry::from(&entry)];
+        struct S {
+            model: LookupPanelModel,
+            theme: Theme,
+            actions: ActionSink<OverlayAction>,
+        }
+        fn view(s: &S, _cx: &mut rune::Cx<S>) -> El {
+            col().w(411.0).h(600.0).child(lookup_panel(
+                &s.model,
+                &s.theme,
+                &PanelPlacement {
+                    style: SheetStyle::BottomSheet,
+                    panel_h: 300.0,
+                    at_top: false,
+                    top_pin: None,
+                    bottom_pin: Some(0.0),
+                    left_pin: None,
+                    right_pin: None,
+                    width: None,
+                    content_width: Some(387.0),
+                    scroll_key: None,
+                },
+                &s.actions,
+            ))
+        }
+        let (sink, _q) = ActionSink::queue();
+        let mut rt = rune::Runtime::new(
+            S {
+                model,
+                theme: theme::overlay_theme(),
+                actions: sink,
+            },
+            view,
+            (411.0, 914.0),
+            rune::Env::new(true, 1.0),
+        );
+        let families = rt.add_static_font(crate::fonts::SANS_FONT);
+        rt.set_font_families(&families[0], &families[0]);
+        rt.frame(0.0);
+        // Panel: x 0..411, padding 12; entry card padding 10; example box body
+        // starts after the "1. " column and pads 8 on each side.
+        let mut max_right = 0.0f32;
+        for e in rt.elements() {
+            if let Some(text) = &e.text {
+                if text.contains("これは") || text.contains("折り返") {
+                    max_right = max_right.max(e.rect[0] + e.rect[2]);
+                }
+            }
+        }
+        assert!(max_right > 0.0, "example text was not rendered");
+        assert!(
+            max_right <= 389.0,
+            "example text overflows the entry card (right={max_right})"
+        );
     }
 
     #[test]

@@ -302,6 +302,9 @@ impl Default for EntryOptions {
 // Pure inline-flow helpers
 // ---------------------------------------------------------------------------
 
+/// Horizontal padding inside an entry card (each side).
+pub const ENTRY_CARD_PADDING: f32 = 10.0;
+
 /// Body text size in definitions/examples and the ruby size that sits above it.
 pub const DEF_TEXT_SIZE: f32 = 15.0;
 pub const DEF_RUBY_SIZE: f32 = 9.0;
@@ -642,7 +645,7 @@ pub fn entry_card_ui(
     col()
         .w_full()
         .gap(5.0)
-        .padding(10.0)
+        .padding(ENTRY_CARD_PADDING)
         .fill(theme.bg)
         .radius(10.0)
         .child(entry_view_ui(entry, theme, opts, actions))
