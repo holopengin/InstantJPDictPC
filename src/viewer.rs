@@ -38,7 +38,8 @@ use jpdict_ui::alternatives::{
 };
 use jpdict_ui::entry::{self, EntryOptions};
 use jpdict_ui::glyph::{
-    CameraState as UiCameraState, GlyphFitMode, GlyphLine, GlyphQuad, GlyphSelection, ZoomMode,
+    CameraState as UiCameraState, DragTracker, GlyphFitMode, GlyphLine, GlyphQuad, GlyphSelection,
+    ZoomMode,
 };
 use jpdict_ui::lookup::LookupPanelModel;
 use jpdict_ui::neighbors::{NeighborLineModel, NeighborsModel};
@@ -163,6 +164,8 @@ pub struct OcrViewer {
     toast_until: Option<Instant>,
     /// Screenshot opacity under the overlay scrim.
     overlay_screenshot_alpha: f32,
+    /// Persistent pan state across Rune view rebuilds.
+    drag_tracker: DragTracker,
 }
 
 impl OcrViewer {
@@ -202,6 +205,7 @@ impl OcrViewer {
             diff_active: false,
             toast_until: None,
             overlay_screenshot_alpha: 0.86,
+            drag_tracker: DragTracker::new(),
         }
     }
 
@@ -754,6 +758,8 @@ impl OcrViewer {
             show_boxes: None,
             fit_mode: GlyphFitMode::Mobile,
             screenshot_alpha: Some(self.overlay_screenshot_alpha),
+            side_column_width: theme::sheet::SIDE_COLUMN_WIDTH,
+            drag_tracker: self.drag_tracker.clone(),
         }
     }
 

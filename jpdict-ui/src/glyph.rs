@@ -5,7 +5,7 @@
 //! `blue_scan`) and the desktop viewer's ink-fit helpers are retained for the
 //! optional `GlyphFitMode::InkFit` path.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::tok::Theme;
@@ -408,6 +408,96 @@ pub struct BoxStyle {
     pub radius: f32,
 }
 
+/// Persistent per-gesture pan state.
+///
+/// Rune rebuilds the view tree (and recreates every handler closure) between
+/// pointer events, so drag progress must not live in a closure-local `Rc`.
+/// Hosts own one `DragTracker` per overlay surface and pass clones through
+/// [`GlyphLayerOptions`]/[`crate::overlay::OverlayLayout`]; each gesture
+/// resets it on `Phase::Down`.
+#[derive(Clone, Debug, Default)]
+pub struct DragTracker(std::rc::Rc<RefCell<PanProgress>>);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PanProgress {
+    dragged: bool,
+    prev_x: f32,
+    prev_y: f32,
+    disabled: bool,
+    long_pressed: bool,
+}
+
+/// Result of finishing a drag gesture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DragEnd {
+    pub dragged: bool,
+    pub long_pressed: bool,
+}
+
+impl DragTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start a new gesture that may pan.
+    pub fn begin(&self) {
+        *self.0.borrow_mut() = PanProgress::default();
+    }
+
+    /// Start a new gesture that must not pan (e.g. the pointer went down on
+    /// the open sheet's guard area).
+    pub fn begin_disabled(&self) {
+        *self.0.borrow_mut() = PanProgress {
+            disabled: true,
+            ..PanProgress::default()
+        };
+    }
+
+    /// Feed a `Phase::Move`'s cumulative travel since the press. Returns the
+    /// incremental delta since the previous move once the drag threshold has
+    /// been crossed.
+    pub fn step(&self, threshold: f32, dx: f32, dy: f32) -> Option<(f32, f32)> {
+        let mut st = self.0.borrow_mut();
+        if st.disabled {
+            return None;
+        }
+        if !st.dragged && (dx.abs() > threshold || dy.abs() > threshold) {
+            st.dragged = true;
+        }
+        if !st.dragged {
+            return None;
+        }
+        let step_x = dx - st.prev_x;
+        let step_y = dy - st.prev_y;
+        st.prev_x = dx;
+        st.prev_y = dy;
+        if step_x != 0.0 || step_y != 0.0 {
+            Some((step_x, step_y))
+        } else {
+            None
+        }
+    }
+
+    pub fn mark_long_pressed(&self) {
+        self.0.borrow_mut().long_pressed = true;
+    }
+
+    /// Finish the gesture and reset the tracker for the next one.
+    pub fn end(&self) -> DragEnd {
+        let mut st = self.0.borrow_mut();
+        let out = DragEnd {
+            dragged: st.dragged,
+            long_pressed: st.long_pressed,
+        };
+        *st = PanProgress::default();
+        out
+    }
+
+    pub fn reset(&self) {
+        *self.0.borrow_mut() = PanProgress::default();
+    }
+}
+
 /// Layout/inputs for the glyph layer (not part of the serde UI state).
 #[derive(Clone)]
 pub struct GlyphLayerOptions {
@@ -423,6 +513,8 @@ pub struct GlyphLayerOptions {
     pub pan_threshold: f32,
     /// Screenshot opacity under the scrim (`0..=1`).
     pub image_opacity: f32,
+    /// Host-owned persistent pan tracker (survives view rebuilds).
+    pub drag_tracker: DragTracker,
 }
 
 impl Default for GlyphLayerOptions {
@@ -439,6 +531,7 @@ impl Default for GlyphLayerOptions {
             show_boxes: None,
             pan_threshold: metrics::PAN_THRESHOLD,
             image_opacity: theme::IMAGE_OPACITY,
+            drag_tracker: DragTracker::default(),
         }
     }
 }
@@ -490,6 +583,7 @@ pub fn glyph_layer(
         options.camera,
         options.zoom_mode,
         options.pan_threshold,
+        options.drag_tracker.clone(),
     );
 
     let long_press = GlyphLongPress::new(
@@ -823,13 +917,6 @@ fn glyph_el(
     Some(e)
 }
 
-#[derive(Clone, Copy, Default)]
-struct DragProgress {
-    dragged: bool,
-    prev_x: f32,
-    prev_y: f32,
-}
-
 #[derive(Clone)]
 struct GlyphDrag {
     lines: Rc<Vec<GlyphLine>>,
@@ -838,10 +925,11 @@ struct GlyphDrag {
     camera: CameraState,
     zoom_mode: ZoomMode,
     threshold: f32,
-    state: Rc<Cell<DragProgress>>,
+    tracker: DragTracker,
 }
 
 impl GlyphDrag {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         lines: Rc<Vec<GlyphLine>>,
         actions: ActionSink<OverlayAction>,
@@ -849,6 +937,7 @@ impl GlyphDrag {
         camera: CameraState,
         zoom_mode: ZoomMode,
         threshold: f32,
+        tracker: DragTracker,
     ) -> Self {
         Self {
             lines,
@@ -857,36 +946,20 @@ impl GlyphDrag {
             camera,
             zoom_mode,
             threshold,
-            state: Rc::new(Cell::new(DragProgress::default())),
+            tracker,
         }
     }
 
     fn handle(&self, d: &mut Drag) {
-        let mut st = self.state.get();
         match d.phase {
-            Phase::Down => {
-                st = DragProgress::default();
-                self.state.set(st);
-            }
+            Phase::Down => self.tracker.begin(),
             Phase::Move => {
-                if !st.dragged && (d.dx.abs() > self.threshold || d.dy.abs() > self.threshold) {
-                    st.dragged = true;
+                if let Some((dx, dy)) = self.tracker.step(self.threshold, d.dx, d.dy) {
+                    self.actions.emit(OverlayAction::Pan { dx, dy });
                 }
-                if st.dragged {
-                    let dx = d.dx - st.prev_x;
-                    let dy = d.dy - st.prev_y;
-                    st.prev_x = d.dx;
-                    st.prev_y = d.dy;
-                    self.state.set(st);
-                    if dx != 0.0 || dy != 0.0 {
-                        self.actions.emit(OverlayAction::Pan { dx, dy });
-                    }
-                }
-                self.state.set(st);
             }
             Phase::Up => {
-                let was_dragged = st.dragged;
-                self.state.set(DragProgress::default());
+                let was_dragged = self.tracker.end().dragged;
                 if was_dragged || d.cancelled() {
                     return;
                 }
@@ -1121,5 +1194,33 @@ mod tests {
             let tree = rt.a11y_json();
             assert!(tree.contains("glyph-1-0") || tree.contains("glyph"), "{tree}");
         }
+    }
+
+    #[test]
+    fn drag_tracker_keeps_incremental_deltas_across_rebuilds() {
+        let tracker = DragTracker::new();
+        tracker.begin();
+        assert_eq!(tracker.step(8.0, 5.0, 0.0), None);
+        assert_eq!(tracker.step(8.0, 10.0, 2.0), Some((10.0, 2.0)));
+        // A rebuilt view reuses the same tracker instead of forgetting prev_x.
+        assert_eq!(tracker.step(8.0, 14.0, 5.0), Some((4.0, 3.0)));
+        assert_eq!(tracker.step(8.0, 14.0, 5.0), None);
+        let end = tracker.end();
+        assert!(end.dragged);
+        assert!(!end.long_pressed);
+        // A disabled gesture ignores movement and reports not dragged.
+        tracker.begin_disabled();
+        assert_eq!(tracker.step(8.0, 100.0, 100.0), None);
+        assert!(!tracker.end().dragged);
+    }
+
+    #[test]
+    fn drag_tracker_records_long_press() {
+        let tracker = DragTracker::new();
+        tracker.begin();
+        tracker.mark_long_pressed();
+        let end = tracker.end();
+        assert!(!end.dragged);
+        assert!(end.long_pressed);
     }
 }

@@ -6,8 +6,6 @@
 //! sheet vs desktop side column, composited pinch transform vs crisp relayout,
 //! safe-area/keyboard/status-bar insets, and host-supplied `Pixels` resources.
 
-use std::cell::Cell;
-use std::rc::Rc;
 
 use rune::tok::Theme;
 use rune::{
@@ -20,8 +18,8 @@ use crate::alternatives::{
     self, AlternativesModel, AlternativesPreview, ManualInput,
 };
 use crate::glyph::{
-    self, BoxStyle, CameraState, GlyphFitMode, GlyphLayerModel, GlyphLayerOptions, GlyphLine,
-    GlyphSelection, ZoomMode,
+    self, BoxStyle, CameraState, DragTracker, GlyphFitMode, GlyphLayerModel, GlyphLayerOptions,
+    GlyphLine, GlyphSelection, ZoomMode,
 };
 use crate::lookup::{lookup_panel, LookupPanelModel, PanelPlacement};
 use crate::neighbors::{neighbors_strip, NeighborsLayout, NeighborsModel};
@@ -195,6 +193,10 @@ pub struct OverlayLayout {
     pub fit_mode: GlyphFitMode,
     /// Override screenshot opacity (`AppSettings.overlay_screenshot_alpha`).
     pub screenshot_alpha: Option<f32>,
+    /// Width of the side panel/column in `SheetStyle::SideColumn` layouts.
+    pub side_column_width: f32,
+    /// Host-owned persistent pan tracker (survives view rebuilds).
+    pub drag_tracker: DragTracker,
 }
 
 impl Default for OverlayLayout {
@@ -217,6 +219,8 @@ impl Default for OverlayLayout {
             show_boxes: None,
             fit_mode: GlyphFitMode::Mobile,
             screenshot_alpha: None,
+            side_column_width: theme::sheet::SIDE_COLUMN_WIDTH,
+            drag_tracker: DragTracker::default(),
         }
     }
 }
@@ -312,7 +316,7 @@ fn apply_overlay_pins(
             (placement, None)
         }
         SheetStyle::SideColumn { right } => {
-            let width = theme::sheet::SIDE_COLUMN_WIDTH * layout.ui_scale.max(0.1);
+            let width = layout.side_column_width * layout.ui_scale.max(0.1);
             let placement = PanelPlacement {
                 style,
                 panel_h: layout.viewport.1.max(1.0),
@@ -385,7 +389,7 @@ pub fn overlay_view(
     } else {
         PanelPlacement {
             content_width: Some(
-                (placement.width.unwrap_or(theme::sheet::SIDE_COLUMN_WIDTH)
+                (placement.width.unwrap_or(layout.side_column_width)
                     - theme::sheet::PADDING * 2.0)
                     .max(1.0),
             ),
@@ -405,7 +409,7 @@ pub fn overlay_view(
         .h_full()
         .on_drag_any({
             let actions = actions.clone();
-            let state = Rc::new(Cell::new((false, 0.0f32, 0.0f32)));
+            let tracker = layout.drag_tracker.clone();
             let threshold = pan_threshold;
             move |d: &mut rune::Drag, _tx: &mut Tx| {
                 let guard = if !panel_open || sheet_style != SheetStyle::BottomSheet {
@@ -415,41 +419,24 @@ pub fn overlay_view(
                 } else {
                     Some((panel_top - theme::sheet::SIDE_GUARD, ih))
                 };
-                let mut st = state.get();
                 match d.phase {
                     rune::Phase::Down => {
-                        if let Some((g0, g1)) = guard {
-                            if d.start_y >= g0 && d.start_y <= g1 {
-                                st = (false, f32::NAN, f32::NAN);
-                                state.set(st);
-                                return;
-                            }
+                        let guarded = guard.is_some_and(|(g0, g1)| {
+                            d.start_y >= g0 && d.start_y <= g1
+                        });
+                        if guarded {
+                            tracker.begin_disabled();
+                        } else {
+                            tracker.begin();
                         }
-                        st = (false, 0.0, 0.0);
-                        state.set(st);
                     }
                     rune::Phase::Move => {
-                        if st.1.is_nan() {
-                            return;
-                        }
-                        if !st.0 && (d.dx.abs() > threshold || d.dy.abs() > threshold) {
-                            st.0 = true;
-                        }
-                        if st.0 {
-                            let dx = d.dx - st.1;
-                            let dy = d.dy - st.2;
-                            st.1 = d.dx;
-                            st.2 = d.dy;
-                            state.set(st);
-                            if dx != 0.0 || dy != 0.0 {
-                                actions.emit(OverlayAction::Pan { dx, dy });
-                            }
-                        } else {
-                            state.set(st);
+                        if let Some((dx, dy)) = tracker.step(threshold, d.dx, d.dy) {
+                            actions.emit(OverlayAction::Pan { dx, dy });
                         }
                     }
                     rune::Phase::Up => {
-                        state.set((false, 0.0, 0.0));
+                        tracker.end();
                     }
                 }
             }
@@ -499,6 +486,7 @@ pub fn overlay_view(
         image_opacity: layout
             .screenshot_alpha
             .unwrap_or(model.overlay_screenshot_alpha),
+        drag_tracker: layout.drag_tracker.clone(),
     };
     root = root.child(glyph::glyph_layer(
         &glyph_model,
@@ -681,15 +669,18 @@ pub fn overlay_view(
                     long_press_copy: layout.long_press_copy,
                 },
                 SheetStyle::SideColumn { right } => {
-                    let width = theme::sheet::SIDE_COLUMN_WIDTH * layout.ui_scale.max(0.1);
+                    let width = layout.side_column_width * layout.ui_scale.max(0.1);
                     let nwidth = theme::sheet::NEIGHBOR_COLUMN_WIDTH * layout.ui_scale.max(0.1);
+                    // The neighbour column sits directly inside the panel:
+                    // panel right -> neighbour pinned `width` from the right;
+                    // panel left -> neighbour pinned `width` from the left.
                     NeighborsLayout {
                         orientation: Orientation::Vertical,
                         is_landscape: layout.viewport.0 > layout.viewport.1,
                         top_pin: Some(0.0),
                         bottom_pin: Some(0.0),
-                        left_pin: if right { Some(width) } else { None },
-                        right_pin: if right { None } else { Some(width) },
+                        left_pin: if right { None } else { Some(width) },
+                        right_pin: if right { Some(width) } else { None },
                         viewport_w: layout.viewport.0,
                         width: nwidth,
                         viewport_h: layout.viewport.1,
