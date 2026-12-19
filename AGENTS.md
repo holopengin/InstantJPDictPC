@@ -25,9 +25,9 @@ are mirrored byte-for-byte from the Android repo. Verify with
 `.githooks/pre-commit` hook and the `shared-ocr-sync` workflow run the same
 check, which also verifies the Android conformance cases/images and their
 generated `PIN.txt` (the script's `--update` mirrors PC → mobile for those and
-mobile → PC for the assets) and checks the shared Rune pin/patch set via
-`tools/check_rune_pin.sh` (PC root `Cargo.toml` vs Android
-`rune_overlay/Cargo.toml`). The Android repo is the source of truth for the
+mobile → PC for the assets) and checks the shared Rune pin and zero-patch
+rule via `tools/check_rune_pin.sh` (PC root and `jpdict-ui/Cargo.toml` vs
+Android `rune_overlay/Cargo.toml`). The Android repo is the source of truth for the
 native cores and shared assets; this repo is the source of truth for
 `jpdict-core`, `jpdict-ui`, the Rune pin, the conformance corpus and the
 pipeline docs.

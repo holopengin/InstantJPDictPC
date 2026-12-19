@@ -21,8 +21,8 @@ with the desktop app.
 | Component | Licence | Notice / text |
 |---|---|---|
 | InstantJPDictPC binary, `jpdict-core`, `jpdict-ui` | AGPL-3.0-or-later | [LICENSE](LICENSE); `assets/licenses/texts/agpl-3.0.txt` |
-| **Rune** (`anomalyco/rune`, `dev` @ `da556304d781a9a112eefec58b3aa16693ff5bbb`) — shared UI runtime; also patches the `wgpu`, `winit`, `sctk-adwaita`, `parley_engine`, `wgpu-hal` and `naga` forks at that rev | MIT (Rune); MIT/Apache-2.0 per transitive crate; OFL-1.1 for Rune's bundled fonts | `assets/licenses/notices/rune.txt`, `assets/licenses/texts/rust/rune-LICENSE`, `assets/licenses/texts/rust/rune-THIRD_PARTY_NOTICES.md`, and the row-per-crate Rust section of `assets/licenses/INDEX.txt` |
-| Rune's transitive Rust closure (reproduced from `rune_overlay/Cargo.lock`, including AccessKit, jni, ndk, parley_engine, wgpu, winit, naga, taffy, zune-inflate, …) | per crate (MIT/Apache/MPL/OFL as declared) | per-crate rows and texts under `assets/licenses/texts/rust/`, plus canonical `assets/licenses/texts/{mit,apache-2.0,ofl-1.1}.txt` fallbacks |
+| **Rune** (`anomalyco/rune`, `dev` @ `8fba5ae961cb2eb6177e9027c61e83d9751e34ab`) — shared UI runtime (zero vendored crates; no `[patch.crates-io]` entries) | MIT (Rune); MIT/Apache-2.0 per transitive crate; OFL-1.1 for Rune's bundled fonts | `assets/licenses/notices/rune.txt`, `assets/licenses/texts/rust/rune-LICENSE`, `assets/licenses/texts/rust/rune-THIRD_PARTY_NOTICES.md`, and the row-per-crate Rust section of `assets/licenses/INDEX.txt` |
+| Rune's transitive Rust closure (reproduced from `rune_overlay/Cargo.lock`, including `rune-a11y`, `rune-text`, `jni-sys`, `ttf-parser`, `image`, `zune-inflate`, …) | per crate (MIT/Apache/MPL/OFL as declared) | per-crate rows and texts under `assets/licenses/texts/rust/`, plus canonical `assets/licenses/texts/{mit,apache-2.0,ofl-1.1}.txt` fallbacks |
 | `jpdict-core` Rust dependency closure (SQLite/rusqlite, zip, sha2, image/imageproc, ttf-parser, uniffi, …) | per crate (MPL-2.0 for uniffi, MIT/Apache otherwise, bundled SQLite public domain) | Rust section of `assets/licenses/INDEX.txt` and `assets/licenses/texts/rust/`; the desktop `Cargo.lock` is the source of truth for desktop-only crates |
 | Canonical overlay fonts `fonts/NotoSansJP-Regular.ttf`, `fonts/NotoSerifJP-Regular.ttf` | OFL-1.1 | `assets/licenses/texts/ofl-1.1.txt`, `assets/licenses/notices/noto-sans-jp.txt`, `noto-serif-jp.txt` |
 | PP-OCRv6 small detection/recognition models + `vocab.json` | Apache-2.0 | `assets/licenses/texts/apache-2.0.txt`, `assets/licenses/notices/paddleocr-pp-ocrv6.txt` |
@@ -35,7 +35,7 @@ with the desktop app.
 
 The Android licence bundle carries rows for the `nav_graph_core` and
 `rune_overlay` closures; `rune_overlay` includes the complete Rune workspace
-and its patched forks, so the desktop Rune attribution is complete. The desktop
+and its crates.io transitive closure, so the desktop Rune attribution is complete. The desktop
 binary additionally links a few desktop-only crates from its root `Cargo.lock`
 (for example `zbus`, `rfd`, `jxl-oxide`, `fontdue`, `directories`); their
 licence texts are in the crates' published sources and should be added here if

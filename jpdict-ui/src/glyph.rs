@@ -668,7 +668,7 @@ pub fn glyph_layer(
             .on_a11y_action_handler(A11yActionHandler::any({
                 let actions = actions.clone();
                 move |key: &str, action, _tx: &mut Tx| {
-                    if action != rune::accesskit::Action::Click {
+                    if action != rune::a11y::Action::Click {
                         return false;
                     }
                     let Some((line, char)) = parse_glyph_key(key) else {
@@ -795,7 +795,7 @@ pub fn glyph_layer(
                 .on_a11y_action_handler(A11yActionHandler::any({
                     let actions = actions.clone();
                     move |key: &str, action, _tx: &mut Tx| {
-                        if action != rune::accesskit::Action::Click {
+                        if action != rune::a11y::Action::Click {
                             return false;
                         }
                         let Some((line, char)) = parse_glyph_key(key) else {

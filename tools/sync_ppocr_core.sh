@@ -22,8 +22,9 @@
 # rewrites its generated PIN.txt. The recognition/char_placement image folders
 # stay PC-hosted on purpose (see the mobile conformance README).
 #
-# The Rune git pin and [patch.crates-io] fork set must match between this
-# repo's root Cargo.toml and the Android rune_overlay/Cargo.toml; that check is
+# The Rune git pin must match between this repo's root and jpdict-ui
+# Cargo.toml files and the Android rune_overlay/Cargo.toml, with no
+# [patch.crates-io] entries (Rune ships zero vendored crates); that check is
 # integrated here (tools/check_rune_pin.sh) so both pre-commit hooks run it.
 #
 # Usage:
@@ -331,7 +332,7 @@ else
   fi
 fi
 
-# ── Rune pin / patch-set guard ──────────────────────────────────────────────
+# ── Rune pin / zero-patch guard ─────────────────────────────────────────────
 if [ -f "$HERE/tools/check_rune_pin.sh" ]; then
   if ! bash "$HERE/tools/check_rune_pin.sh" "$MOBILE"; then
     status=1

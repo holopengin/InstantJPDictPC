@@ -7,7 +7,7 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 jpdict-core = { path = "../jpdict-core", default-features = false }
-rune = { git = "https://github.com/anomalyco/rune", rev = "da556304d781a9a112eefec58b3aa16693ff5bbb" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "8fba5ae961cb2eb6177e9027c61e83d9751e34ab" }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

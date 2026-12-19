@@ -32,22 +32,12 @@ zbus = { version = "5.19", features = ["blocking-api"] }
 
 # GUI: Rune for the frontend, settings and annotated-image viewer.
 # Pinned to a `dev` revision: Rune is pre-release and `dev` is never rewritten.
-rune = { git = "https://github.com/anomalyco/rune", rev = "da556304d781a9a112eefec58b3aa16693ff5bbb" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "8fba5ae961cb2eb6177e9027c61e83d9751e34ab" }
 
 # File dialogs
 rfd = "0.14"
 
 # Platform data directories
 directories = "6.0"
-
-# Rune ships patched forks in its workspace; Cargo does not inherit a
-# dependency's patches, so the app must patch them at the same revision.
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "da556304d781a9a112eefec58b3aa16693ff5bbb" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "da556304d781a9a112eefec58b3aa16693ff5bbb" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "da556304d781a9a112eefec58b3aa16693ff5bbb" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "da556304d781a9a112eefec58b3aa16693ff5bbb" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "da556304d781a9a112eefec58b3aa16693ff5bbb" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "da556304d781a9a112eefec58b3aa16693ff5bbb" }
 
 [profile.release]

@@ -432,7 +432,7 @@ pub fn run(db: Arc<DictionaryDatabase>, data_dir: PathBuf) -> anyhow::Result<()>
     static FONTS: &[&[u8]] = &jpdict_ui::fonts::FONTS;
     let face = AppSettings::load(&data_dir).overlay_font;
     let spec = AppSpec::<FrontendApp> {
-        title: "Instant JP Dict",
+        title: "Instant JP Dict".into(),
         size: (560.0, 420.0),
         fonts: FONTS,
         families: jpdict_ui::fonts::families_for(face),

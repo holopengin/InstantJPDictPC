@@ -1694,7 +1694,7 @@ pub fn run(
 ) -> anyhow::Result<()> {
     static FONTS: &[&[u8]] = &jpdict_ui::fonts::FONTS;
     let spec = AppSpec::<ViewerApp> {
-        title: "Instant JP Dict",
+        title: "Instant JP Dict".into(),
         size,
         fonts: FONTS,
         families: jpdict_ui::fonts::families_for(face),
