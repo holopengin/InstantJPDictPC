@@ -1,9 +1,12 @@
 # 01 — Blood UI / native host capability inventory (for InstantJPDict port)
 
-Verified against Blood commit `b2863773` (v0.0.19) in `/tmp/opencode/blood`
-(`pkg/ui`, `pkg/ui/android`, `pkg/ui/desktop`, `pkg/ui/linux|mac|win|ios`,
-`docs/guide/ui.md`, `pkg/ui/README.md`, `pkg/ui/AGENTS.md`). This document is the
-capability/gap map for replacing `jpdict-ui` + `rune_overlay` + PC Rune viewer/screens.
+Verified against Blood `v0.0.22` (release commit `0d07ddcf`; installed CLI
+`0.0.22 #22a8a91f`) in `/tmp/opencode/blood` (checked out at tag `v0.0.22`):
+`pkg/ui`, `pkg/ui/android`, `pkg/ui/desktop`, `pkg/ui/linux|mac|win|ios`,
+`docs/guide/ui.md`, `pkg/ui/README.md`, `pkg/ui/AGENTS.md`. The earlier draft was
+checked against dev `b2863773`; dev-only APIs absent from `v0.0.22` are excluded.
+This document is the capability/gap map for replacing `jpdict-ui` + `rune_overlay` +
+PC Rune viewer/screens.
 
 ## 1. Programming model and layout
 
@@ -28,11 +31,12 @@ capability/gap map for replacing `jpdict-ui` + `rune_overlay` + PC Rune viewer/s
   (Start/Center/End/Baseline), `justify`, `pad`; defaults `w: Fill, h: Hug`. No absolute
   x/y or transforms.
 - **Style** (`ui.Style`): pad, radius/per-corner radii/squircle/capsule/circle, border,
-  bg/hover_bg/pressed_bg, border/text colors, font, text_align, text_trim, uniform
-  `scale` with anchor, subtree `opacity`/hover/pressed opacity, shadow (blur/dy/alpha),
-  gradient, clip_children, transition (`Inherit`/`Snap`/curve or `animate`), FLIP
-  springs, fade_enter/fade_exit, overlay + `blocks_input`, frost/glass (macOS only),
-  vibrancy. **No rotation, shear, or non-uniform scale.**
+  bg/hover_bg/pressed_bg, border/text colors, font, text_align, text_trim, subtree
+  `opacity`/hover/pressed opacity, shadow (blur/dy/alpha), gradient, clip_children,
+  transition (`Inherit`/`Snap`/curve or `animate`), FLIP springs, fade_enter/fade_exit,
+  overlay + `blocks_input`, frost/glass (macOS only), vibrancy. **No node transform
+  (rotation, shear, or uniform/non-uniform scale) and no anchor/direction fields in
+  `v0.0.22`** (`Style.scale`/`anchor_x`/`anchor_y`/`direction` are dev-only).
 - **Themes/tokens**: `ui.tokens.Theme.Dark` / `.Light` (token table/semantic colors,
   typography, motion tokens); `pkg/ui/theme_scope`, `ui.kit` takes `.Dark`/`.Light` or
   custom themes; `ui.Color` is linear RGBA with `srgb`, `over_srgb`, `mix_srgb`, alpha
@@ -67,8 +71,10 @@ capability/gap map for replacing `jpdict-ui` + `rune_overlay` + PC Rune viewer/s
 - **Text fields/IME**: `View.field` (simple), `View.text_field` (`ui.TextField` with
   undo/selection/IME composition), multiline `View.editor`/`SharedDocument`
   (`ui.doc`); Android native `BloodEditor` + `ui.android.Editor` handles soft keyboard,
-  composing, selection handles, clipboard, text scale and IME insets/`EV_IME` animation.
-  Desktop field editing/key handling is built in.
+  composing, selection handles, clipboard, text scale (`EV_TEXT_SCALE`/`scaled_size`)
+  and insets/IME via `EV_EDGES` (reported during API 30+ insets animations; `v0.0.22`
+  has no separate `EV_IME` per-sample event). Desktop field editing/key handling is
+  built in.
 - **No rich document renderer** (`ui.doc` is a plain UTF-8 edit buffer); rich entry
   rendering is app-level.
 
@@ -98,8 +104,9 @@ custom Blood theme/layout constants (colors/radii/typography/sheet sizes).
   wgpu (requires wgpu-native v29), macOS Metal, Windows D3D12.
 - **Immediate marks**: `View.paint_rect(PaintRect)` (positioned styled quad inside an
   open row/col/stack before children), `View.paint_text(text, PaintText { at: Rect,
-  color, font, pin_x/pin_y, scale, trim_cap, shift_x/shift_y, fade_y })` — positioned,
-  scaled text marks with no retained nodes/accessibility. These can draw arbitrary
+  color, font, pin_x/pin_y, trim_cap, shift_x/shift_y, fade_y })` — positioned text
+  marks (glyph size via `Font.size_pt`/`Font.scale`; no per-mark `scale` field in
+  `v0.0.22`) with no retained nodes/accessibility. These can draw arbitrary
   per-character glyph boxes and colors (OCR overlay) **except rotation/tilt**, and they
   are clipped/banded/culled like children.
 - **Canvas**: `View.canvas(key, size, paint)` with `ui.canvas.Ctx` stroked lines,
@@ -112,8 +119,8 @@ custom Blood theme/layout constants (colors/radii/typography/sheet sizes).
   must either get a Blood `paint_text`/image blend-mode extension or be composited
   into a new RGBA image in Blood/`pkg/image` on toggle/OCR update (CPU recomposite cost
   to validate; image store limit applies).
-- **No rotation/transform on text or images** beyond uniform `Style.scale` and
-  `paint_text.scale`; tilt-rotated OCR lines / rotated glyphs need a Blood primitive
+- **No rotation/transform on text or images**, and no `Style.scale` or `PaintText.scale`
+  in `v0.0.22`; tilt-rotated OCR lines / rotated glyphs need a Blood primitive
   extension (rotated text/image runs) or a custom GPU/host pass; vertical glyph forms
   can use shared Unicode vertical-form mapping (as current code already does) plus
   per-char boxes.
@@ -176,18 +183,24 @@ custom Blood theme/layout constants (colors/radii/typography/sheet sizes).
     native methods.
   - `BloodView` is a `FrameLayout` owning a `SurfaceView`, a dedicated render thread,
     `Choreographer` scheduler, touch/scroll/fling/pinch, keyboard/gamepad (arrows/Enter/
-    Escape/Back), IME via `BloodEditor`, insets/edge-to-edge (`EV_EDGES`), predictive
-    back (`REQ_BACK`/`REQ_BACK_PREVIEW`), snapshot/restore, `postEvent`/`EV_EXTERNAL`
-    from any thread, `requestFrame`; text scale `EV_TEXT_SCALE`; screen-reader bridge
-    (`BloodAccessibility`, `EV_ACCESS`/`EV_ACCESS_ACTION`, reader projection export,
-    custom actions); font asset registration via `ui.android.font`; image uploads with
-    1,024/16 MiB cap.
+    Escape/Back), IME via `BloodEditor`/`ui.android.Editor`, insets/edge-to-edge
+    (`EV_EDGES`, animated insets on API 30+; no separate `EV_IME` event in `v0.0.22`),
+    Back via `REQ_BACK` reply bit and Escape delivery (interactive predictive-back
+    preview `REQ_BACK_PREVIEW`/`EV_BACK`/`BACK_*` is dev-only, not in `v0.0.22`),
+    snapshot/restore, `postEvent`/`EV_EXTERNAL` from any thread, `requestFrame`; text
+    scale `EV_TEXT_SCALE`; touch capture `REQ_CAPTURE`; pinch `EV_PINCH`; screen-reader
+    bridge (`BloodAccessibility`, `EV_ACCESS`/`EV_ACCESS_ACTION`, reader projection
+    export, custom actions, scroll actions); font asset registration via
+    `ui.android.font`; image uploads with 1,024/16 MiB cap. On API 36,
+    `android:enableOnBackInvokedCallback="false"` is required to keep receiving Back
+    as a key; the current app manifest already sets it.
   - **Not documented/tested as a Service overlay**: `BloodView` is designed for an
     Activity content view. Current app's accessibility overlay is a Service-owned
     `WindowManager` window (`TYPE_ACCESSIBILITY_OVERLAY`) with a translucent
     `SurfaceView`/RuneView and IME. Porting this needs a spike: adding `BloodView` to
     WindowManager from `AccessibilityService` (Context/lifecycle/insets/InputMethodManager
-    assumptions), transparent SurfaceView format, and focus/IME/Back behavior; if it
+    assumptions), transparent SurfaceView format, and focus/IME/Back behavior
+    (`REQ_BACK`/Escape; `EV_EDGES` for animated insets; no `EV_IME` in `v0.0.22`); if it
     does not work as-is, extend BloodView/host (or provide a thin Java `BloodSurfaceHost`
     using `ui.android` C/JNI with the same shared Blood model). This is a top risk.
   - Android build target: Blood currently exposes **`android-arm64`** only
@@ -200,12 +213,15 @@ custom Blood theme/layout constants (colors/radii/typography/sheet sizes).
 
 ## 7. Accessibility and testing
 
-- **Accessibility**: `View.role`/label/action semantics, `describe` helpers,
-  `describe_heading/switch`, `Window.flush_a11y/push_a11y`; desktop host projects tree
-  to OS a11y (macOS/Windows; Linux disabled); Android `BloodView` projects to
-  TalkBack with `BloodAccessibility` and custom actions. Current Rune overlay uses
-  accessibility roles/labels/actions for glyph buttons/chips/cards — port them to
-  `v.role`/`v.on_click`/`v.describe*` and verify TalkBack.
+- **Accessibility**: roles are inferred from node kinds (Button/Text/Scroll/List/
+  Heading via header, etc.), with `View.describe`/`describe_switch`/`describe_bytes`/
+  `describe_u64` state/value flags, `View.decorative`, `View.shared`,
+  `Window.flush_a11y/push_a11y` (`describe_heading` is not in `v0.0.22`); desktop host
+  projects tree to OS a11y (macOS/Windows; Linux disabled); Android `BloodView`
+  projects to TalkBack with `BloodAccessibility`, reader projection export and custom
+  actions. Current Rune overlay uses accessibility roles/labels/actions for glyph
+  buttons/chips/cards — port them to proper node kinds/`v.on_click`/`v.describe*` and
+  verify TalkBack.
 - **Headless/golden testing**: `ui.FakeShell {}`, `ui.Window.headless(.Dark)`,
   `ui.OutlineText {}` deterministic text metrics; `Window.headless_with`,
   `ui.Scene`/`step_outline_with` + `ui.engine.encode_gpu` for frame inspection;
@@ -225,9 +241,10 @@ custom Blood theme/layout constants (colors/radii/typography/sheet sizes).
 | Screenshot background + opacity/scrim | `View.image` + `Style.opacity`/overlay quad | Fit (release/replace image when screenshot changes; watch 16 MiB Android cap). |
 | Per-char OCR glyph boxes/colors/hit-testing | `paint_text`/`paint_rect` positioned marks + pure hit testing; no rotation | Fit for upright text; add rotated text/glyph marks to Blood (or custom pass) for tilt; vertical forms via Unicode shared helper. |
 | Diff view (blue scan + multiply red glyphs) | No multiply blend | Add blend mode to Blood text/image paint, or CPU composite RGBA image in Blood/`pkg/image` on toggle/OCR update. |
-| Pan/zoom/pinch/double-tap + persistent drag | `on_drag`/`on_input`, touch pipeline, scale; host camera state | Fit; port persistent drag tracker logic into Blood state; validate touch drag vs scroll. |
+| Pan/zoom/pinch/double-tap + persistent drag | `on_drag`/`on_input`, touch/pinch pipeline; host camera state; no node scale transform in `v0.0.22` | Fit; port persistent drag tracker logic into Blood state; keep zoom/pan as camera/geometry transform (or upstream transform primitive); validate touch drag vs scroll. |
 | Clipboard copy/toast | text clipboard `Window.clipboard_*`; toast custom/`ui.kit`; Android Kotlin ClipboardManager seam | Fit; tablets/Android host implements clipboard seam (desktop `ui.desktop` clipboard file/PNG only on mac/win). |
 | Android accessibility overlay + share/camera/manual screens | BloodView Activity host; service overlay not supported/verified; text/IME/reader bridge present | **Gap/spike**: extend/verify BloodView for Service `TYPE_ACCESSIBILITY_OVERLAY` + transparency; keep Kotlin/Java service/activities for Android APIs. |
+| Android Back / predictive back | `REQ_BACK` + Escape delivery; manifest opt-out; no interactive preview in `v0.0.22` | Fit with current `enableOnBackInvokedCallback=false`; add the dev-only preview protocol upstream only if required. |
 | Android x86_64 emulator | Only `android-arm64` target | **Gap**: add x86_64 target upstream or use arm64 devices. |
 | Desktop KWin capture/global shortcut | No D-Bus/KWin bindings | **Seam**: small C/Blood helper for ScreenShot2/kglobalaccel/desktop auth (replaces zbus). |
 | Desktop Linux file dialogs/notifications/clipboard files | `ui.desktop` stub (Unsupported) | **Gap**: implement Linux backend in Blood/portal or C helper; macOS/Windows available. |

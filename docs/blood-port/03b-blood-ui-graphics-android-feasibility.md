@@ -1,8 +1,10 @@
 # 03b — Blood UI/graphics/Android feasibility and required extensions
 
 This is the implementation-feasibility companion to `01` (capability inventory).
-Verified against Blood `b2863773` (`pkg/ui`, `pkg/ui/android`, `pkg/ui/desktop`,
-`docs/guide/ui.md`, `pkg/ui/AGENTS.md`).
+Verified against Blood `v0.0.22` (release commit `0d07ddcf`; installed CLI
+`0.0.22 #22a8a91f`) (`pkg/ui`, `pkg/ui/android`, `pkg/ui/desktop`,
+`docs/guide/ui.md`, `pkg/ui/AGENTS.md`). The earlier draft was checked against dev
+`b2863773`; dev-only APIs absent from `v0.0.22` are excluded.
 
 ## 1. What Blood UI gives us directly
 
@@ -13,10 +15,11 @@ Verified against Blood `b2863773` (`pkg/ui`, `pkg/ui/android`, `pkg/ui/desktop`,
 - **Layout**: column/row/stack/scroll/grid/virtual list, flex/grid sizing, padding/gap,
   align/justify, wraps via text nodes; no absolute coordinates in `Box`.
 - **Immediate painting**: `View.paint_rect` (positioned quads) and `View.paint_text`
-  (`PaintText { at: Rect, color, font, pin_x/y, scale, trim_cap, shift, fade_y }`)
-  draw arbitrary positioned/scaled text marks attached to an open group without
-  retained nodes/accessibility. This is the key building block for the OCR glyph layer
-  (per-character boxes, color, font size/scale, selection highlight via paint_rect) and
+  (`PaintText { at: Rect, color, font, pin_x/y, trim_cap, shift_x/shift_y, fade_y }`;
+  no per-mark `scale` field in `v0.0.22`) draw arbitrary positioned text marks attached
+  to an open group without retained nodes/accessibility. Glyph size comes from
+  `Font.size_pt`/`Font.scale`. This is the key building block for the OCR glyph layer
+  (per-character boxes, color, font size, selection highlight via paint_rect) and
   preview labels.
 - **Images**: `Window.upload_image/replace_image/release_image`, `View.image`;
   external textures via `upload_external`/`bind_external`; screenshot/read_pixels for
@@ -24,25 +27,29 @@ Verified against Blood `b2863773` (`pkg/ui`, `pkg/ui/android`, `pkg/ui/desktop`,
   for offline assets and golden comparisons.
 - **Input/touch/IME/accessibility**: pointer/hover/drag/wheel/pinch/key/focus,
   `on_input` capture, `on_drag`, `on_click`, `on_key`, `v.key`, Android BloodView
-  native touch/scroll/fling/pinch/IME/keyboard/gamepad/Back/predictive-back and
-  TalkBack projection layer; desktop left-button pointer/keyboard/IME/field editing.
+  native touch/scroll/fling/pinch/IME/keyboard/gamepad/Back (`REQ_BACK`/Escape;
+  interactive predictive-back preview is dev-only, not in `v0.0.22`) and TalkBack
+  projection layer; desktop left-button pointer/keyboard/IME/field editing.
 - **Hosts**: desktop `SurfaceMode` (Standard/FloatingPanel/OverlayHud/Headless),
   multi-window, per-window fonts (`Window.font`; Linux accepts font-file path), clipboard
   text, screenshot/read_pixels, optional Wayland layer shell; Android `ui.android`
   Activity/BloodView host with C23 Vulkan/text/image store, font asset slots, snapshot
-  restore, EV_EXTERNAL, reader/editor callbacks; macOS/Windows `ui.desktop` file dialogs/
-  clipboard images/notifications.
+  restore, `EV_EXTERNAL`, `EV_EDGES` (animated insets API 30+), `EV_TEXT_SCALE`,
+  `EV_PINCH`, `REQ_CAPTURE`, reader/editor callbacks (`ui.android.Editor`); macOS/Windows
+  `ui.desktop` file dialogs/clipboard images/notifications.
 
 ## 2. Gaps requiring design/upstream work
 
 | Need | Gap today | Recommended approach |
 |---|---|---|
-| Tilted OCR glyphs / rotated lines | No rotation on `PaintText`, images or nodes (`Style.scale` uniform only) | Add a rotation/transform to `PaintText`/text GPU run (angle field/homography) in Blood (`pkg/ui/gpu` + Android/desktop shaders), or render tilted line glyphs via a custom GPU pass in `packages/ui`/native; upright glyphs use `paint_text`. Horizontal glyph boxes remain exact hit-test geometry in Blood. |
+| Tilted OCR glyphs / rotated lines | No rotation on `PaintText`, images or nodes; `v0.0.22` has no `Style.scale`/anchor or `PaintText.scale` (dev-only) | Add a rotation/transform to `PaintText`/text GPU run (angle field/homography) in Blood (`pkg/ui/gpu` + Android/desktop shaders), or render tilted line glyphs via a custom GPU pass in `packages/ui`/native; upright glyphs use `paint_text`. Horizontal glyph boxes remain exact hit-test geometry in Blood. |
+| Node/group zoom & pan transform | No `Style.scale`/anchor or node translate in `v0.0.22` | Keep camera/zoom state in Blood and transform geometry/composite images (as current app does); add a Blood transform primitive only if needed for animation parity. |
+| Android Back / predictive back | `v0.0.22` has `REQ_BACK` + Escape delivery; no interactive preview (`REQ_BACK_PREVIEW`/`EV_BACK`/`BACK_*` dev-only) | Current manifest sets `enableOnBackInvokedCallback=false`, so Escape-style Back matches parity; if interactive preview is required, add upstream. |
 | Diff view multiply | Only straight-alpha sRGB blending; no multiply blend mode | Either (a) add a `multiply` blend flag to text/image GPU primitives in Blood (all hosts), or (b) composite blue-scan screenshot + red OCR text into an RGBA image in Blood/`pkg/image` (or host) on toggle/OCR update and upload one image. Option (b) avoids shader forks but needs CPU cost validation (1080×2400) and image-store budget. |
 | Rich entry cards: ruby, mixed runs, inline CJK wrap, tables, examples, pitch line | Simple text runs only; no styled spans/ruby/inline flow | Build a small layout layer in `packages/ui`: manual line breaking using `measure_text` + `row`/`text`/`stack` (as current `jpdict-ui::entry` does with Rune), ruby as stacked two-text columns, tables as grids/rows, example boxes as bordered columns. If that is too slow/messy at full card fill, extend Blood text nodes with inline spans/ruby (upstream) rather than thousands of nodes. Golden-test wrapping with the bundled Noto fonts. |
 | Horizontal neighbour strip scrolling | `View.scroll` is vertical-only (`scroll`/`scroll_x` not in Blood View API docs; check `pkg/ui/view.blood` has only `open_scroll`) | Use `on_drag` + fixed-width clipped row (`clip_children` + manual `shift_x` via a container? nodes have no translate) or add horizontal scroll viewport/offset support to Blood `Kind.Scroll`; alternatively wrap neighbour chips into multiple rows/vertical column. Adding horizontal scroll to Blood is likely cleanest for parity. |
 | Rich panel layout & anchors | No absolute positioning, no per-node offset outside stack alignment | Use `stack` + `align`/`justify`/fixed sizes for sheets/panels; glyph boxes use `paint_rect`/`paint_text`. For sheet animations, `Style.transition`/springs animate layout/opacity; manual inline pass ensures same design. |
-| Android accessibility overlay Service | `BloodView` documented for Activity content, not `WindowManager` `TYPE_ACCESSIBILITY_OVERLAY`; SurfaceView default opaque | Stage 0 spike: add `BloodView` to Service WindowManager, ensure transparent surface (`PixelFormat.TRANSLUCENT`/setZOrder), WindowInsets/IME/Back/focus work; if not, add a supported service-overlay mode/Java host wrapper around `ui.android` C/JNI. Keep Kotlin service/activity for OS APIs. |
+| Android accessibility overlay Service | `BloodView` documented for Activity content, not `WindowManager` `TYPE_ACCESSIBILITY_OVERLAY`; SurfaceView default opaque | Stage 0 spike: add `BloodView` to Service WindowManager, ensure transparent surface (`PixelFormat.TRANSLUCENT`/setZOrder), WindowInsets/IME/Back/focus work (`EV_EDGES` for animated insets; no `EV_IME` in `v0.0.22`; Back via `REQ_BACK`/Escape); if not, add a supported service-overlay mode/Java host wrapper around `ui.android` C/JNI. Keep Kotlin service/activity for OS APIs. |
 | Android image store limits | ≤1024 images / 16 MiB total | For 1080×2400 RGBA (~10.4 MB) screenshot + diff/preview, release replaced images and tile/limit uploads; extend `image_store.h` budget upstream if needed. |
 | Android x86_64 emulator | Only `android-arm64` build target | Add x86_64 target upstream or test on arm64 emulator/devices; plan CI accordingly. |
 | Right-click copy menu (desktop) | Linux/Windows native shells deliver only left-button mouse; macOS forwards right-click to AppKit only | Bind copy menu to keyboard/Shift+click/long-press, or extend Blood desktop shells to forward secondary clicks. |
@@ -70,10 +77,12 @@ Verified against Blood `b2863773` (`pkg/ui`, `pkg/ui/android`, `pkg/ui/desktop`,
   uses standard View APIs and `Context`; it is plausible to add it to WindowManager from
   the service, but not documented or tested. A Stage-0 spike must check: SurfaceView
   format/alpha, `WindowManager.LayoutParams` focus/soft input, `WindowInsets`/IME
-  animation callbacks in a service window, Back key delivery, TalkBack projection,
-  tap-drag vs scroll, screen capture timing, overlay teardown/recreate. If changes are
-  needed, keep them in the unified repo's `apps/android/host/` (or contribute upstream);
-  the shared Blood model/UI stays identical.
+  animation callbacks in a service window (`EV_EDGES` on API 30+; no `EV_IME`
+  per-sample event in `v0.0.22`), Back key delivery (`REQ_BACK`/Escape; current manifest
+  opts out of predictive back), TalkBack projection, tap-drag vs scroll, screen capture
+  timing, overlay teardown/recreate. If changes are needed, keep them in the unified
+  repo's `apps/android/host/` (or contribute upstream); the shared Blood model/UI stays
+  identical.
 - **Platform code kept**: `OcrAccessibilityService` (capture/takeScreenshot, node tree
   reading, key filtering, overlay window lifecycle), CameraX Activity, Share/Manual
   Activities (intents, SAF, EXIF/compose/preview crops, clipboard via Android APIs),
@@ -81,8 +90,9 @@ Verified against Blood `b2863773` (`pkg/ui`, `pkg/ui/android`, `pkg/ui/desktop`,
   Java bridge. All state/lookup/geometry/formatting/UI now come from Blood packages.
 - **Fonts/text**: register `fonts/NotoSansJP-Regular.ttf` / `NotoSerifJP-Regular.ttf`
   assets via `ui.android.font(handle, face, "fonts/...ttf", weight, false)` in the
-  first event; use user/system face slots for serif/sans; Android's Paint/Typeface text
-  engine provides CJK shaping/ruby layout via Blood's text APIs.
+  first event; use user/system face slots for serif/sans; use `ui.android.Editor`,
+  `EV_TEXT_SCALE`/`ui.android.scaled_size` for native fields; Android's
+  Paint/Typeface text engine provides CJK shaping/ruby layout via Blood's text APIs.
 - **Build**: `blood build jpdict.android --emit cdylib --target android-arm64 -o
   libjpdict_blood.so`; Gradle task compiles/links Java/Kotlin host + packages lib +
   ncnn/kana prebuilt libs + assets + fonts; 16 KiB alignment check; R8; release

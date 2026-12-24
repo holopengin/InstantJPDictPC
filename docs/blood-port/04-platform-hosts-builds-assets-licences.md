@@ -13,9 +13,11 @@ Citations use `path:line` or a named file section. Sources are labelled:
   branch `experiment/rune-overlay`, commit `a066ad9`). This is the current
   Rune-overlay experiment plus the shipped Android app; the temporary `.rune`
   identity is not part of the target layout.
-- **Blood**: `/tmp/opencode/blood` (checkout at `b2863773`; installed CLI
-  0.0.19; Blood is pre-1.0 and explicitly does not promise compatibility
-  before 1.0).
+- **Blood**: `/tmp/opencode/blood` (checked out at tag `v0.0.22`, release commit
+  `0d07ddcf`; installed CLI `0.0.22 #22a8a91f`; 1373 commits since `v0.0.19`; Blood
+  is pre-1.0 and explicitly does not promise compatibility before 1.0). This dossier is
+  verified against the release tag, not the `dev` branch (`b2863773` is 135 commits
+  ahead of the tag's branch point and lacks 13 release-hardening commits).
 
 The plan separates what exists today from proposed changes. Anything marked
 "verify" or "open question" is not established by the sources inspected.
@@ -127,8 +129,8 @@ seam is a boundary violation.
 | Dictionary/data persistence | `jp.data` with path/stream adapter | app-private files plus SAF import through Kotlin host | `~/.local/share/instantjpdict` with its existing legacy migration behavior (`[PC] src/main.rs`, `[PC] src/settings_window.rs`) | data tests, old-data migration fixtures, lookup cache tests |
 | Catalog network and downloads | `jp.data` | Android host only touches network on user Import; manifest declares `INTERNET` for the catalog (`[Android] app/src/main/AndroidManifest.xml:16-24`) | desktop equivalent downloader, same pinned metadata/SHA checks | mock HTTP server, offline tests, checksum tests |
 | Settings and bookmarks | `jp.data` + `jp.ui` models | Android storage adapter and file import/export through host | desktop settings/bookmark store under the existing data directory | SettingsStore/Bookmark/Export tests plus migration tests |
-| Screen rendering, input, IME and accessibility projection | `jp.ui` + Blood `ui`; Android additionally `ui.android` | `BloodView` + copied C23 Android host sources and Java `org.bloodlang.ui` classes (`[Blood] pkg/ui/android/README.md`, "Native host (C23)", "Touch gestures", "Keys and Back", "Screen readers") | Blood `ui` desktop backend (Wayland/X11/WGPU/Vulkan + HarfBuzz/FreeType on Linux; AppKit/Metal on macOS; Win32/D3D12/DirectWrite on Windows; `[Blood] pkg/ui/package.blood:1-65`) | headless model/layout tests; Android instrumented/device tests; manual TalkBack/IME |
-| Overlay session and window lifecycle | `jp.ui` state machine, host window operations | accessibility service + `WindowManager` overlay hosting a Blood surface; preserve predictive-back opt-out (`enableOnBackInvokedCallback=false`, manifest lines 5-10, 43-45) | desktop overlay/capture UI host | session/back tests; manual device check; verify `BloodView` works inside a service overlay before relying on it |
+| Screen rendering, input, IME and accessibility projection | `jp.ui` + Blood `ui`; Android additionally `ui.android` | `BloodView` + copied C23 Android host sources and Java `org.bloodlang.ui` classes (`[Blood] pkg/ui/android/README.md`, "Native host (C23)", "Touch gestures", "Keys and Back", "Screen readers"); `EV_EDGES` animated insets API 30+, `EV_TEXT_SCALE`, `EV_PINCH`, `REQ_CAPTURE`, `ui.android.Editor`; no `EV_IME` per-sample event in `v0.0.22` | Blood `ui` desktop backend (Wayland/X11/WGPU/Vulkan + HarfBuzz/FreeType on Linux; AppKit/Metal on macOS; Win32/D3D12/DirectWrite on Windows; `[Blood] pkg/ui/package.blood:1-65`) | headless model/layout tests; Android instrumented/device tests; manual TalkBack/IME |
+| Overlay session and window lifecycle | `jp.ui` state machine, host window operations | accessibility service + `WindowManager` overlay hosting a Blood surface; preserve predictive-back opt-out (`enableOnBackInvokedCallback=false`, manifest lines 5-10, 43-45), which matches `v0.0.22` Back delivery (`REQ_BACK`/Escape; interactive preview `REQ_BACK_PREVIEW`/`EV_BACK`/`BACK_*` is dev-only) | desktop overlay/capture UI host | session/back tests; manual device check; verify `BloodView` works inside a service overlay before relying on it |
 | Screen capture and camera input | `jp.ocr` receives pixels; host owns capture | `OcrAccessibilityService` screen capture + CameraX viewfinder + image share intents; existing `ProtoCameraActivity`, `ShareImageActivity` manifest entries (`[Android] app/src/main/AndroidManifest.xml:135-150, 207-239`) | KWin `ScreenShot2` D-Bus capture and desktop setup flow in current `src/capture.rs`; preserve `--capture` / `--setup-capture` behavior or its documented replacement | manual capture matrix; end-to-end OCR on synthetic frames; existing CLI headless tests |
 | Platform activities/intents and file access | app entry parameters and host commands | `MainActivity`, `ManualLookupActivity`, `ShareImageActivity`, `CrashReportActivity`, SAF picker, `FileProvider` (`protofileprovider`), static shortcuts | single desktop app entry, file chooser, open-image/URL/email/crash reporting | manifest/shortcut/orientation unit tests; manual share/SAF/camera checks |
 | Fonts and asset bytes | `jp.ui` font slots and asset manifest; canonical `assets/` | APK uncompressed TTF assets plus `ui.android.font(...)`/`Typeface.Builder` (`[Blood] pkg/ui/android/README.md`, "App fonts") | assets/fonts next to executable and in the AppImage; desktop font APIs | font/layout tests; launch smoke on a clean install |
@@ -141,9 +143,11 @@ Two seams need explicit spikes before the design is frozen:
    keys in the service (`[Android] app/src/main/java/com/holopengin/instantjpdict/RuneOverlayHost.kt:1-60`).
    Blood documents a normal `BloodView` host and `NativeActivity`, not a
    WindowManager-managed accessibility overlay. Prototype this on a real
-   device, including touch, IME, Back, rotation and TalkBack, or keep the
-   overlay window host as a thin Android view/controller while Blood renders
-   the scene. The OS window ownership must not move app logic into Kotlin.
+   device, including touch, IME (`EV_EDGES` for animated insets; no `EV_IME` in
+   `v0.0.22`), Back (`REQ_BACK`/Escape; current manifest opts out of predictive
+   back), rotation and TalkBack, or keep the overlay window host as a thin Android
+   view/controller while Blood renders the scene. The OS window ownership must not
+   move app logic into Kotlin.
 2. **Background OCR and database work.** `BloodView` callbacks run on the UI
    path. Long OCR, imports and downloads must not block the app thread.
    Define a worker/command seam in the host package and preserve the current
@@ -252,17 +256,29 @@ release in another repository"; `[Blood] docs/guide/packages.md`,
 "Compiler version"). Native host tests require Clang for FFI C sources; the
 current Android NDK provides the cross compiler.
 
+The current baseline is Blood `0.0.22` (release commit `0d07ddcf`; installed CLI
+`0.0.22 #22a8a91f`). Pin `toolchain: "0.0.22"` and re-check these `v0.0.22` rules
+when upgrading: cross-package `priv` field reads are rejected (`sealed_field_read`;
+expose public accessors), `std.dbg`/`std.test.expect_at` require `std.dbg_site()`
+locations, `pkg/bsqlite.ShmMap` is sealed and mutable opens reject hard-linked
+sidecars, custom `Fs` layers must report real `Stat.nlink`/`FileId` (use
+`std.sim.mem_tree_nlink` in simulated trees), `pkg/quic` caps include `.Fs`,
+`pkg/http` adds `HpackError.WorkLimit`, and `CACHE_FORMAT` is 34 (`SIG_HASH_DOMAIN`
+`b2.sig.v16`), so compiler upgrades invalidate query caches cleanly. If adopting a
+newer Blood version, update this dossier and `package.lock` together.
+
 ### 2.2 C and C++ native cores
 
 Blood's FFI `Link` configuration compiles C sources and links libraries on
 each host (`[Blood] docs/guide/ffi.md`; the `ui` package uses
 `c_sources`, `include_dirs`, `c_flags`, `libs`, `frameworks` and `ld_flags`
-in `[Blood] pkg/ui/package.blood:12-64`). The current Blood driver recognises
-C and Objective-C inputs; I found no documented or implemented `.cpp`
-compilation path in `Ffi`'s `c_sources`. `clang++` appears only as a linker
-driver name in the compiler toolchain code. Treat C++ support as unverified
-until a minimal FFI build spike compiles a `.cpp` file; do not design the
-OCR build around `c_sources` accepting ncnn/kana C++.
+in `[Blood] pkg/ui/package.blood:12-64`). In `v0.0.22`, `Ffi` still exposes only
+`common`, `macos`, `linux`, `windows` Link sections (no `android` section). The
+current Blood driver recognises C and Objective-C inputs; I found no documented
+or implemented `.cpp` compilation path in `Ffi`'s `c_sources`. `clang++` appears
+only as a linker driver name in the compiler toolchain code. Treat C++ support as
+unverified until a minimal FFI build spike compiles a `.cpp` file; do not design
+the OCR build around `c_sources` accepting ncnn/kana C++.
 
 External native build is the safe plan:
 
@@ -362,14 +378,22 @@ Android entry points:
   sufficient. The app has exported share/process-text activities and an
   accessibility service, so a conventional Android shell with BloodView is
   the lower-risk default (`[Blood] pkg/ui/android/README.md`, "Native host
-  (C23)").
+  (C23)"). The `v0.0.22` Android host includes
+  `BloodView`/`BloodEditor`/`BloodAccessibility`, `ui.android.Editor` native
+  text fields, `EV_EDGES` animated insets on API 30+, `EV_TEXT_SCALE`/
+  `scaled_size`, `EV_PINCH`, `REQ_CAPTURE`, and `REQ_BACK`/Escape Back
+  delivery; there is no `EV_IME` per-sample event or interactive
+  predictive-back preview (`REQ_BACK_PREVIEW`/`EV_BACK`/`BACK_*` are dev-only).
 - Follow the UI README copy layout: copy `AndroidApp.h` and `host/` into the
   host package, plus the UI host headers (`ui_host_abi.h`,
   `ui_host_abi_gen.h`, `ui_clips.h`, `ui_icons.h`, `mac/ui_types.h`).
   Declare the four `blood_android_open`, `blood_android_close`,
-  `blood_android_event`, `blood_android_snapshot` exports and the
-  `blood_ui_live_relayout_cb` callback permission in the Android host
-  package (`[Blood] pkg/ui/android/README.md`, "Native host (C23)").
+  `blood_android_event`, `blood_android_snapshot` exports (plus
+  `blood_android_editor`/`blood_android_reader` if native fields or the
+  screen-reader projection are used) and the `blood_ui_live_relayout_cb`
+  callback permission in the Android host package (`[Blood]
+  pkg/ui/android/README.md`, "Native host (C23)", "Native text fields",
+  "Screen readers").
 - Keep manifest semantics that tests and users rely on: `INTERNET` only for
   catalog downloads (`AndroidManifest.xml:16-24`), optional camera feature,
   `queries` for mailto, `enableOnBackInvokedCallback=false` for the
@@ -377,7 +401,10 @@ Android entry points:
   process-text filters on `ManualLookupActivity`, `ShareImageActivity` with
   `fullSensor` and configChanges, CameraX activity, FileProvider and
   `OcrAccessibilityService` with `BIND_ACCESSIBILITY_SERVICE`. Preserve
-  `singleTop` and shortcut generation (`AndroidManifest.xml:54-89`).
+  `singleTop` and shortcut generation (`AndroidManifest.xml:54-89`). The
+  opt-out matches `v0.0.22` Escape/`REQ_BACK` Back delivery; if predictive
+  back is enabled later, OR `ui.android.REQ_BACK` into `surface.requests`
+  while a layer can close.
 - The old `patch_uniffi_string_sanitise.py` fixed lone-surrogate crashes in
   the generated UniFFI string converter. The generated bindings will be
   deleted; the replacement Java/Blood/FFI string boundary must retain this
@@ -451,9 +478,10 @@ Proposed required CI jobs, each using the pinned Blood toolchain:
 | Asset/provenance/licence verification | Linux | checks from section 3.5 (models/provenance, fork pin, licence index, no LFS pointers, no stale mirror) |
 | Optional macOS/Windows matrix | macOS arm64 / Windows x64 | only after target scope is approved; compile and launch smoke, full packaging/signing separate |
 
-A concrete CI blocker: Blood's documented Android target is `android-arm64`
-(`aarch64-unknown-linux-android28`); I found no `android-x86_64` Blood
-target in the targets docs or CLI. The current Android project can build an
+A concrete CI blocker: Blood's documented Android target in `v0.0.22` is still
+`android-arm64` (`aarch64-unknown-linux-android28`); there is no
+`android-x86_64` Blood target in the targets docs or CLI, and `Ffi` manifests
+still lack an `android` Link section. The current Android project can build an
 `x86_64` emulator variant with `-PemulatorAbi` and ships x86_64 JNI
 libraries in the experiment (`[Android] app/build.gradle.kts:219-225`), but
 Blood cannot compile an x86_64 Android library without adding/upstreaming a
@@ -727,7 +755,10 @@ In the unified repo:
 
 Blood supports `test` blocks, seeded tests `(seed: u64)`,
 `provide { std.sys.MemFs }`, `std.r#test.TempDir`, assertion helpers and
-VM/native execution (`[Blood] docs/guide/testing.md`). UI testing uses
+VM/native execution (`[Blood] docs/guide/testing.md`). In `v0.0.22`, custom and
+simulated `Fs` layers must report real `Stat.nlink` and file IDs for mutable
+`bsqlite`/`kv` opens (use `std.sim.mem_tree_nlink` for simulated trees), and
+cross-package `priv` field reads are rejected (`sealed_field_read`). UI testing uses
 `ui.FakeShell`, `ui.Window.headless`, `ui.OutlineText`, app headless
 runner hooks and layout/contrast lint helpers (`[Blood] docs/guide/ui.md`,
 `[Blood] pkg/ui/README.md`). Plan:
@@ -794,11 +825,12 @@ Current test layers to preserve or replace with equivalent coverage:
   release-signed where performance is measured (`[Android] app/build.gradle.kts:202,
   270-295`).
 - Manual/device matrix required before each Android release: accessibility
-  service enablement and overlay over other apps, Back and predictive-back
-  behavior, rotation/refit, text selection/IME, TalkBack projection,
-  camera capture and orientation, share single image, share/process-text
-  manual lookup, SAF dictionary import/download, shortcuts, crash report
-  and settings/bookmark persistence across upgrade.
+  service enablement and overlay over other apps, Back behavior (`REQ_BACK`/
+  Escape with `enableOnBackInvokedCallback=false`; interactive predictive-back
+  preview is not in `v0.0.22`), rotation/refit, text selection/IME, TalkBack
+  projection, camera capture and orientation, share single image, share/
+  process-text manual lookup, SAF dictionary import/download, shortcuts, crash
+  report and settings/bookmark persistence across upgrade.
 - Blood and x86_64 emulator constraint from section 2.5: use arm64 hardware
   or arm64 emulation for Blood-dependent instrumented tests unless a Blood
   x86_64 Android target is added. Keep pure JVM host tests runnable on
@@ -887,9 +919,10 @@ Before tagging a release:
 
 Recommendation: keep the current Rust/Rune apps shippable until the Blood
 ports pass their platform gates, and make the final cutover per platform
-after parity. Blood is pre-1.0, its Android target is arm64-only today, its
-C++ FFI path needs an external build, and the Android accessibility overlay
-plus desktop capture/decoder seams are the highest-risk surfaces. Replacing
+after parity. Blood is pre-1.0 (pinned here to release tag `v0.0.22`), its
+Android target is arm64-only today, its C++ FFI path needs an external build,
+and the Android accessibility overlay plus desktop capture/decoder seams are
+the highest-risk surfaces. Replacing
 both production apps at once would make any one of those failures a full
 rollback.
 
@@ -899,8 +932,9 @@ code cutover:
 - **Stage 0 (baseline and contract).** Freeze the conformance corpus,
   current asset hashes, licence inventory, data/settings formats and
   performance baselines. Map every behavior in `02a` to a test or manual
-  check. Create the Blood workspace skeleton and a minimal FFI/Android
-  spike (C++ static link and `BloodView` overlay/accessibility host test).
+  check. Create the Blood workspace skeleton pinned to `v0.0.22` and a minimal
+  FFI/Android spike (C++ static link and `BloodView` overlay/accessibility host
+  test).
   Exit gate: known gaps documented (Android x86_64, overlay hosting,
   image codecs/dialogs, data migration).
 - **Stage 1 (pure Blood packages and native seam).** Port `jp.core` and the
@@ -1045,3 +1079,8 @@ outside that range and could dominate schedule.
     Blood packages reach parity and merge at cutover? Early merge gives one
     asset/corpus source; late merge avoids maintaining legacy builds in a
     new layout during the port.
+12. **Blood release tracking.** Track release tags (currently `v0.0.22`) or
+    dev? The `v0.0.22` tag lacks dev-only UI APIs (`Style`/`PaintText` scale,
+    predictive-back preview, `EV_IME`, `describe_heading`, RTL); decide
+    whether to wait for upstream releases/backports or adopt a pinned dev
+    commit for any required capability.
